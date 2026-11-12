@@ -46,6 +46,8 @@ public:
     Status quota(uint64_t& totalBytes, uint64_t& usedBytes) override;
 
     static constexpr uint64_t kChunk = 4ull << 20;
+    static constexpr uint64_t kPartParallel = 4;   // concurrent parts per file
+    static constexpr int kMaxPartsInFlight = 8;    // across all concurrent uploads
 
 private:
     using json = nlohmann::json;
@@ -67,6 +69,8 @@ private:
     bool waitForNewCreds(uint64_t oldGen);
     Status stat(const std::string& path, RemoteEntry& out);
     Status moveOnce(const std::string& from, const std::string& to, bool isDir, bool overwrite);
+    Status putPart(const json& ctx, const std::string& target, uint64_t part,
+                   const std::vector<char>& data);
     void logf(const std::string& msg);
 
     static Status mapError(int http, const std::string& code);
@@ -86,6 +90,10 @@ private:
         uint64_t at = 0;  // GetTickCount64
     };
     std::map<std::string, Presigned> presigned_;
+
+    std::mutex partMu_;
+    std::condition_variable partCv_;
+    int partsInFlight_ = 0;
 };
 
 }  // namespace panfs

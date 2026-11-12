@@ -87,6 +87,7 @@ void usage() {
         "  --cache-limit-mb <n>   soft limit for cached remote data (default 4096)\n"
         "  --dir-ttl-ms <n>       directory listing freshness (default 10000)\n"
         "  --upload-delay-ms <n>  wait after the last close before uploading (default 2000)\n"
+        "  --upload-workers <n>   files uploaded concurrently (default 6)\n"
         "  --label <text>         volume label\n"
         "  --read-only            mount read-only\n"
         "  --recall-attr          flag files as recall-on-data-access (no Explorer thumbnails)\n"
@@ -117,6 +118,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--cache-limit-mb") vo.cacheLimit = _wtoi64(next().c_str()) * (1ull << 20);
         else if (a == L"--dir-ttl-ms") vo.dirTtlMs = _wtoi(next().c_str());
         else if (a == L"--upload-delay-ms") vo.uploadDelayMs = _wtoi(next().c_str());
+        else if (a == L"--upload-workers") vo.uploadWorkers = _wtoi(next().c_str());
         else if (a == L"--label") fo.volumeLabel = next();
         else if (a == L"--read-only") fo.readOnly = vo.readOnly = true;
         else if (a == L"--recall-attr") fo.recallAttribute = true;

@@ -40,6 +40,7 @@ public:
     std::atomic<int> listCalls{0}, readCalls{0}, uploadCalls{0}, removeCalls{0}, moveCalls{0};
     std::atomic<uint64_t> readBytes{0};
     std::atomic<int> uploadChunkDelayMs{0};
+    std::atomic<int> activeUploads{0}, maxActiveUploads{0};
     uint64_t quotaTotal = 100ull << 30;
 
 private:

@@ -152,7 +152,7 @@ struct Fixture {
         int n = 0;
         std::error_code ec;
         for (auto& e : std::filesystem::directory_iterator(dir + "/journal", ec)) {
-            (void)e;
+            std::cerr << "  [journal left] " << e.path().filename().string() << "\n";
             n++;
         }
         return n;
@@ -723,6 +723,11 @@ static void testJournalHygiene() {
     for (int i = 0; i < N; i++)
         CHECK_ST(f.writeNew("/kept-" + std::to_string(i) + ".txt", "x" + std::to_string(i)), Status::Ok);
     CHECK(f.idle());
+    if (f.journalLeft() != 0) {
+        std::lock_guard<std::mutex> g(f.evMu);
+        for (auto& e : f.events)
+            if (e.type == "log") std::cerr << "  [debug] " << e.type << " " << e.path << " " << e.detail << "\n";
+    }
     CHECK(f.journalLeft() == 0);
     for (int i = 0; i < N; i++) CHECK(f.be->exists("/kept-" + std::to_string(i) + ".txt"));
     CHECK(!f.be->exists("/gone-0.txt") && !f.be->exists("/gone-149.txt"));
@@ -808,6 +813,34 @@ static void testJournalRaces() {
     CHECK(f.vfs->pendingUploads() == 0);
 }
 
+static void testReadAheadAndParallelUploads() {
+    Fixture f;
+    std::string data = pattern(20 * MB + 7, 21);
+    f.be->put("/stream.bin", data);
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    CHECK_ST(f.vfs->open("/stream.bin", h, fi), Status::Ok);
+    std::string got(data.size(), '\0');
+    for (uint64_t off = 0; off < data.size(); off += MB) {
+        size_t n = 0;
+        size_t len = static_cast<size_t>(std::min<uint64_t>(MB, data.size() - off));
+        CHECK_ST(f.vfs->read(h, off, len, got.data() + off, n), Status::Ok);
+    }
+    f.vfs->close(h);
+    CHECK(got == data);
+    // 21 blocks in windows of 1, 3, 5 (2+4 after hits), 9, 3: far fewer than 21 requests.
+    CHECK(f.be->readCalls.load() <= 6);
+    CHECK(f.be->readBytes.load() == data.size());  // nothing fetched twice
+
+    // Several files upload at the same time.
+    Fixture g(10);
+    g.be->uploadChunkDelayMs = 40;
+    for (int i = 0; i < 6; i++) CHECK_ST(g.writeNew("/p" + std::to_string(i), pattern(MB, i)), Status::Ok);
+    CHECK(g.idle());
+    for (int i = 0; i < 6; i++) CHECK(g.remote("/p" + std::to_string(i)) == pattern(MB, i));
+    CHECK(g.be->maxActiveUploads.load() >= 2);
+}
+
 static void testDirectoryListing() {
     Fixture f;
     f.be->put("/b.txt", "b");
@@ -860,6 +893,7 @@ int main() {
         {"localOnlyFiles", testLocalOnlyFiles},
         {"openFilesUpload", testOpenFilesUpload},
         {"journalRaces", testJournalRaces},
+        {"readAheadAndParallelUploads", testReadAheadAndParallelUploads},
         {"directoryListing", testDirectoryListing},
     };
     const char* only = std::getenv("PANFS_TEST");  // run a single test by name

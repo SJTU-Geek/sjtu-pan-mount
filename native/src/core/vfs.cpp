@@ -64,6 +64,7 @@ struct Node : std::enable_shared_from_this<Node> {
     // or beyond it never need fetching (they are local data or zeros).
     uint64_t hydrateLimit = 0;
     uint64_t lastReadEnd = 0;
+    uint32_t readAhead = 0;          // current read-ahead window in blocks
     std::atomic<uint64_t> cachedBytes{0};
 };
 
@@ -202,7 +203,9 @@ Status Vfs::start() {
     if (started_) return Status::Ok;
     started_ = true;
     stopping_ = false;
-    worker_ = std::thread([this] { workerLoop(); });
+    int nWorkers = std::max(1, opt_.uploadWorkers);
+    for (int i = 0; i < nWorkers; i++)
+        workers_.emplace_back([this, i] { workerLoop(i == 0); });
     return Status::Ok;
 }
 
@@ -214,7 +217,9 @@ void Vfs::stop() {
         for (auto& n : pending_) n->cancelUpload = true;
     }
     workCv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    for (auto& w : workers_)
+        if (w.joinable()) w.join();
+    workers_.clear();
     std::lock_guard<std::mutex> g(mu_);
     started_ = false;
 }
@@ -641,7 +646,7 @@ Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
     for (uint64_t b = b0; b <= b1; b++) {
         if (!needsFetch(n.get(), b)) continue;
         uint64_t e = b;
-        while (e + 1 <= b1 && needsFetch(n.get(), e + 1) && e - b + 1 < 8) e++;
+        while (e + 1 <= b1 && needsFetch(n.get(), e + 1) && e - b + 1 < kMaxReadAhead + 1) e++;
         uint64_t off = b * kBlock;
         uint64_t end = std::min((e + 1) * kBlock, n->hydrateLimit);
         size_t len = static_cast<size_t>(end - off);
@@ -675,16 +680,20 @@ Status Vfs::read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& trans
     if (len == 0) return Status::Ok;
 
     uint64_t b0 = off / kBlock, b1 = (off + len - 1) / kBlock;
+    // Sequential streams double the read-ahead window (2, 4, ... kMaxReadAhead
+    // blocks); any seek resets it so random access only fetches what it needs.
+    bool sequential = off != 0 && off == n->lastReadEnd;
+    n->readAhead = sequential ? std::min<uint32_t>(n->readAhead ? n->readAhead * 2 : 2, kMaxReadAhead)
+                              : 0;
     bool miss = false;
     for (uint64_t b = b0; b <= b1 && !miss; b++) miss = needsFetch(n.get(), b);
     if (miss) {
-        s = fetchBlocks(n, b0, b1);
+        uint64_t end = b1;
+        if (n->readAhead && n->hydrateLimit > 0)
+            end = std::max(b1, std::min<uint64_t>(b1 + n->readAhead, (n->hydrateLimit - 1) / kBlock));
+        s = fetchBlocks(n, b0, end);  // one request covers the read and the read-ahead
+        if (s != Status::Ok && end > b1) s = fetchBlocks(n, b0, b1);  // read-ahead is best effort
         if (s != Status::Ok) return s;
-        // Sequential access: read ahead (best effort, errors ignored).
-        if (off == n->lastReadEnd && off != 0 && n->hydrateLimit > 0) {
-            uint64_t lastBlock = (n->hydrateLimit - 1) / kBlock;
-            if (b1 < lastBlock) fetchBlocks(n, b1 + 1, std::min(b1 + 3, lastBlock));
-        }
     }
     s = n->file.pread(off, buf, len);
     if (s != Status::Ok) return s;
@@ -1062,9 +1071,13 @@ void Vfs::releaseHandles() {
 }
 
 bool Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
-    n->uploadDue = Clock::now() + std::chrono::milliseconds(delayMs);
+    auto due = Clock::now() + std::chrono::milliseconds(delayMs);
     bool fresh = pending_.insert(n).second;
-    workCv_.notify_all();
+    // Writes re-arm the timer on every call; only wake the workers when the
+    // deadline actually moved earlier (a later one is noticed when they wake).
+    bool earlier = fresh || due < n->uploadDue;
+    n->uploadDue = due;
+    if (earlier) workCv_.notify_all();
     return fresh;
 }
 
@@ -1082,11 +1095,11 @@ size_t Vfs::pendingUploads() {
 bool Vfs::waitIdle(int timeoutMs) {
     std::unique_lock<std::mutex> lk(mu_);
     return idleCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                            [&] { return pending_.empty(); });
+                            [&] { return pending_.empty() && uploadsInFlight_ == 0; });
 }
 
-void Vfs::workerLoop() {
-    recoverJournal();
+void Vfs::workerLoop(bool recover) {
+    if (recover) recoverJournal();
     std::unique_lock<std::mutex> lk(mu_);
     while (!stopping_) {
         NodePtr pick;
@@ -1116,6 +1129,7 @@ void Vfs::workerLoop() {
             continue;
         }
         pick->uploading = true;
+        uploadsInFlight_++;
         pick->cancelUpload = false;
         lk.unlock();
         runUpload(pick);
@@ -1136,6 +1150,7 @@ void Vfs::runUpload(const NodePtr& n) {
         else cond.expectAbsent = true;
     }
     emit("uploadStart", path, std::to_string(size));
+    auto began = Clock::now();
 
     IBackend::Reader reader = [&](uint64_t off, char* buf, size_t len) -> Status {
         if (n->cancelUpload) return Status::Cancelled;
@@ -1208,14 +1223,22 @@ void Vfs::runUpload(const NodePtr& n) {
     if (s == Status::Ok) {
         if (done) journalForget(n, true);
         if (!conflictPath.empty()) emit("conflict", path, conflictPath);
-        else if (done) emit("uploadDone", path);  // otherwise a newer version is queued
+        else if (done)  // otherwise a newer version is queued
+            emit("uploadDone", path,
+                 std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    Clock::now() - began).count()) + "ms");
     } else if (s != Status::Cancelled) {
         emit("uploadFailed", path, statusName(s));
     }
-    // Wake waiters only after the journal and events are settled.
+    if (s == Status::Ok) maybeEvict();
+    // Idle only once the journal and events of this upload are settled: with
+    // several workers, an empty queue alone does not mean everything is done.
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        uploadsInFlight_--;
+    }
     uploadCv_.notify_all();
     idleCv_.notify_all();
-    if (s == Status::Ok) maybeEvict();
 }
 
 // ------------------------------------------------- delete / rename / close ----
@@ -1305,6 +1328,9 @@ void Vfs::close(OpenFile* h) {
             std::lock_guard<std::mutex> g(mu_);
             if (n->deleted || !n->dirty || isLocalOnlyName(n->name)) return;
             scheduleLocked(n, opt_.uploadDelayMs);  // re-arms the debounce timer
+            // The open-file hold-back no longer applies: the effective deadline
+            // may have moved earlier even if uploadDue did not.
+            workCv_.notify_all();
             announce = !n->announced;
             n->announced = true;
             path = pathOfLocked(n.get());

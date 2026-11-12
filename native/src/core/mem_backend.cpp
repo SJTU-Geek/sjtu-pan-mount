@@ -88,6 +88,16 @@ Status MemBackend::upload(const std::string& path, uint64_t size, const Reader& 
         }
     }
     // Pull the data without holding the lock (the reader may call back into read()).
+    struct Active {
+        MemBackend* b;
+        explicit Active(MemBackend* self) : b(self) {
+            int now = ++b->activeUploads;
+            int seen = b->maxActiveUploads.load();
+            while (now > seen && !b->maxActiveUploads.compare_exchange_weak(seen, now)) {
+            }
+        }
+        ~Active() { --b->activeUploads; }
+    } active(this);
     std::string data(size, '\0');
     const size_t chunk = 256 * 1024;
     for (uint64_t off = 0; off < size; off += chunk) {

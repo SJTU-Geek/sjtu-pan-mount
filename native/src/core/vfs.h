@@ -32,6 +32,7 @@ struct VfsOptions {
     int dirTtlMs = 10000;                 // directory listing freshness
     int uploadDelayMs = 2000;             // debounce after the last close
     int openIdleMs = 30000;               // upload a file that stays open once unmodified this long
+    int uploadWorkers = 6;                // files uploaded concurrently (6 ~ a browser per host)
     int retryBaseMs = 2000;
     int retryMaxMs = 300000;
     bool readOnly = false;
@@ -75,6 +76,9 @@ struct OpenFile {
 class Vfs {
 public:
     static constexpr uint64_t kBlock = 1ull << 20;
+    // Sequential reads double the read-ahead window up to this many blocks;
+    // one ranged request costs ~30 ms of latency, so big windows matter.
+    static constexpr uint32_t kMaxReadAhead = 16;
 
     Vfs(std::shared_ptr<IBackend> backend, VfsOptions opt,
         std::function<void(const Event&)> onEvent = {});
@@ -154,7 +158,7 @@ private:
     std::string journalPath(const std::string& cacheId) const;
     void recoverJournal();
 
-    void workerLoop();
+    void workerLoop(bool recover);
     void runUpload(const NodePtr& n);
     void maybeEvict();
     void emit(const std::string& type, const std::string& path, const std::string& detail = "");
@@ -176,8 +180,9 @@ private:
     std::condition_variable idleCv_;
     bool stopping_ = false;
     bool unmounted_ = false;
+    int uploadsInFlight_ = 0;  // picked by a worker and not fully finished (journal, events)
     bool started_ = false;
-    std::thread worker_;
+    std::vector<std::thread> workers_;
 
     uint64_t quotaTotal_ = 0, quotaUsed_ = 0;
     Clock::time_point quotaAt_{};
