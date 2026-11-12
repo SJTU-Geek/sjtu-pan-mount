@@ -48,6 +48,18 @@ std::wstring toWinName(const std::string& name) {
     return w;
 }
 
+// Core path ("/dir/file") -> Windows path ("\dir\file") with the remote case.
+std::wstring toWinPath(const std::string& corePath) {
+    auto parts = splitPath(corePath);
+    if (parts.empty()) return L"\\";
+    std::wstring out;
+    for (auto& p : parts) {
+        out += L'\\';
+        out += toWinName(p);
+    }
+    return out;
+}
+
 // Windows path ("\dir\file") -> core path ("/dir/file").
 std::string toCorePath(const wchar_t* path) {
     std::wstring w(path ? path : L"");
@@ -97,19 +109,43 @@ struct Ctx {
 
 FsHost* hostOf(FSP_FILE_SYSTEM* fs) { return static_cast<FsHost*>(fs->UserContext); }
 
+// Attribute bits kept for the session (directory / reparse bits are structural).
+const UINT32 kSettableAttrs = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN |
+                              FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE |
+                              FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+
+// New and overwritten files get ARCHIVE like on NTFS; directories do not.
+UINT32 newAttrs(UINT32 requested, bool dir) {
+    UINT32 a = requested & kSettableAttrs;
+    return dir ? a : (a | FILE_ATTRIBUTE_ARCHIVE);
+}
+
+// The volume is case-insensitive. Without a normalized name WinFsp records the
+// upper-cased name the file was opened with, which (among other things) turns
+// a case-only rename into a no-op before it ever reaches us.
+void setNormalizedName(FsHost* host, OpenFile* h, FSP_FSCTL_FILE_INFO* info) {
+    std::wstring w = toWinPath(host->vfs().pathOf(h));
+    FSP_FSCTL_OPEN_FILE_INFO* oi = FspFileSystemGetOpenFileInfo(info);
+    size_t bytes = w.size() * sizeof(WCHAR);
+    if (!oi->NormalizedName || bytes > oi->NormalizedNameSize) return;
+    memcpy(oi->NormalizedName, w.data(), bytes);
+    oi->NormalizedNameSize = static_cast<UINT16>(bytes);
+}
+
 const ULONG kAllocUnit = 4096;
 
 void fill(FsHost* host, const FileInfo& in, FSP_FSCTL_FILE_INFO* out) {
     memset(out, 0, sizeof *out);
     if (in.isDir) {
-        out->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+        out->FileAttributes = FILE_ATTRIBUTE_DIRECTORY | (in.hasAttrs ? in.attrs : 0);
     } else {
-        out->FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        out->FileAttributes = in.hasAttrs ? in.attrs : FILE_ATTRIBUTE_ARCHIVE;
         if (host->options().recallAttribute)
             out->FileAttributes |= FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
     }
     out->FileSize = in.size;
-    out->AllocationSize = (in.size + kAllocUnit - 1) / kAllocUnit * kAllocUnit;
+    uint64_t alloc = (std::max)(in.size, in.alloc);  // parenthesised: windows.h defines max
+    out->AllocationSize = (alloc + kAllocUnit - 1) / kAllocUnit * kAllocUnit;
     out->CreationTime = in.ctime;
     out->LastAccessTime = in.mtime;
     out->LastWriteTime = in.mtime;
@@ -158,19 +194,22 @@ NTSTATUS GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR name, PUINT32 attrs,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32, UINT32,
-                PSECURITY_DESCRIPTOR, UINT64, PVOID* pctx, FSP_FSCTL_FILE_INFO* info) {
+NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32,
+                UINT32 fileAttributes, PSECURITY_DESCRIPTOR, UINT64 allocationSize, PVOID* pctx,
+                FSP_FSCTL_FILE_INFO* info) {
     FsHost* host = hostOf(fs);
     bool dir = (createOptions & FILE_DIRECTORY_FILE) != 0;
     OpenFile* h = nullptr;
     FileInfo fi;
-    Status s = host->vfs().create(toCorePath(name), dir, h, fi);
+    Status s = host->vfs().create(toCorePath(name), dir, h, fi, newAttrs(fileAttributes, dir),
+                                  dir ? 0 : allocationSize);
     if (s != Status::Ok) return toNt(s);
     auto* ctx = new Ctx;
     ctx->h = h;
     ctx->isDir = dir;
     *pctx = ctx;
     fill(host, fi, info);
+    setNormalizedName(host, h, info);
     return STATUS_SUCCESS;
 }
 
@@ -187,14 +226,17 @@ NTSTATUS Open(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32, UINT32, PVOID* pctx,
     ctx->isRoot = name && name[0] == L'\\' && name[1] == L'\0';
     *pctx = ctx;
     fill(host, fi, info);
+    setNormalizedName(host, h, info);
     return STATUS_SUCCESS;
 }
 
-NTSTATUS Overwrite(FSP_FILE_SYSTEM* fs, PVOID c, UINT32, BOOLEAN, UINT64,
+NTSTATUS Overwrite(FSP_FILE_SYSTEM* fs, PVOID c, UINT32 fileAttributes,
+                   BOOLEAN replaceFileAttributes, UINT64 allocationSize,
                    FSP_FSCTL_FILE_INFO* info) {
     FsHost* host = hostOf(fs);
     FileInfo fi;
-    Status s = host->vfs().overwrite(static_cast<Ctx*>(c)->h, fi);
+    Status s = host->vfs().overwrite(static_cast<Ctx*>(c)->h, fi, newAttrs(fileAttributes, false),
+                                     replaceFileAttributes != 0, allocationSize);
     if (s != Status::Ok) return toNt(s);
     fill(host, fi, info);
     return STATUS_SUCCESS;
@@ -202,7 +244,14 @@ NTSTATUS Overwrite(FSP_FILE_SYSTEM* fs, PVOID c, UINT32, BOOLEAN, UINT64,
 
 VOID Cleanup(FSP_FILE_SYSTEM* fs, PVOID c, PWSTR, ULONG flags) {
     // Cleanup cannot fail. Deletion errors are surfaced through Vfs events.
-    hostOf(fs)->vfs().cleanup(static_cast<Ctx*>(c)->h, (flags & FspCleanupDelete) != 0);
+    Vfs& vfs = hostOf(fs)->vfs();
+    auto* ctx = static_cast<Ctx*>(c);
+    if ((flags & FspCleanupSetAllocationSize) && !ctx->isDir) {
+        FileInfo fi;
+        vfs.info(ctx->h, fi);
+        vfs.setAllocation(ctx->h, fi.size, fi);  // drop unused preallocation
+    }
+    vfs.cleanup(ctx->h, (flags & FspCleanupDelete) != 0);
 }
 
 VOID Close(FSP_FILE_SYSTEM* fs, PVOID c) {
@@ -255,12 +304,18 @@ NTSTATUS GetFileInfo(FSP_FILE_SYSTEM* fs, PVOID c, FSP_FSCTL_FILE_INFO* info) {
     return STATUS_SUCCESS;
 }
 
-NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID c, UINT32, UINT64 creationTime, UINT64,
-                      UINT64 lastWriteTime, UINT64, FSP_FSCTL_FILE_INFO* info) {
-    // Attributes are not stored remotely; accepting the call keeps copy tools working.
+NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID c, UINT32 fileAttributes, UINT64 creationTime,
+                      UINT64, UINT64 lastWriteTime, UINT64, FSP_FSCTL_FILE_INFO* info) {
+    // Attributes and times cannot be stored remotely; they are kept for the
+    // mount session, which keeps copy tools and Office working.
     FsHost* host = hostOf(fs);
+    auto* ctx = static_cast<Ctx*>(c);
     FileInfo fi;
-    host->vfs().setTimes(static_cast<Ctx*>(c)->h, creationTime, lastWriteTime, fi);
+    if (fileAttributes != INVALID_FILE_ATTRIBUTES) {
+        Status s = host->vfs().setAttributes(ctx->h, fileAttributes & kSettableAttrs, fi);
+        if (s != Status::Ok) return toNt(s);
+    }
+    host->vfs().setTimes(ctx->h, creationTime, lastWriteTime, fi);
     fill(host, fi, info);
     return STATUS_SUCCESS;
 }
@@ -270,12 +325,9 @@ NTSTATUS SetFileSize(FSP_FILE_SYSTEM* fs, PVOID c, UINT64 newSize, BOOLEAN setAl
     FsHost* host = hostOf(fs);
     auto* ctx = static_cast<Ctx*>(c);
     FileInfo fi;
-    host->vfs().info(ctx->h, fi);
-    // An allocation size only matters when it would cut the file short.
-    if (!setAllocation || newSize < fi.size) {
-        Status s = host->vfs().setSize(ctx->h, newSize, fi);
-        if (s != Status::Ok) return toNt(s);
-    }
+    Status s = setAllocation ? host->vfs().setAllocation(ctx->h, newSize, fi)
+                             : host->vfs().setSize(ctx->h, newSize, fi);
+    if (s != Status::Ok) return toNt(s);
     fill(host, fi, info);
     return STATUS_SUCCESS;
 }

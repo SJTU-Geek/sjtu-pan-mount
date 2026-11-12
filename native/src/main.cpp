@@ -156,7 +156,7 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     Vfs vfs(backend, vo, [](const Event& e) {
-        json j = {{"event", e.type}, {"path", e.path}};
+        json j = {{"event", e.type}, {"path", e.path}, {"pendingUploads", e.pending}};
         if (!e.detail.empty()) j["detail"] = e.detail;
         emitJson(j);
     });

@@ -42,6 +42,12 @@ struct FileInfo {
     FileTime ctime = 0;
     FileTime mtime = 0;
     uint64_t id = 0;
+    // Host-defined attribute bits and preallocated size. The cloud cannot store
+    // either, so they only live for the mount session. hasAttrs == false means
+    // "never set": the host shows its default.
+    uint32_t attrs = 0;
+    bool hasAttrs = false;
+    uint64_t alloc = 0;
 };
 
 struct DirEntry {
@@ -55,6 +61,7 @@ struct Event {
                          // deleteFailed|recovered|recoverFailed
     std::string path;
     std::string detail;
+    size_t pending = 0;  // files still waiting for upload after this event
 };
 
 struct Node;
@@ -77,18 +84,26 @@ public:
 
     Status getInfo(const std::string& path, FileInfo& info);
     Status open(const std::string& path, OpenFile*& h, FileInfo& info);
-    Status create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info);
+    Status create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info,
+                  uint32_t attrs = 0, uint64_t alloc = 0);
     // Truncate-to-zero on an open file (CREATE_ALWAYS / TRUNCATE_EXISTING / supersede).
-    Status overwrite(OpenFile* h, FileInfo& info);
+    // replaceAttrs: attributes become `attrs`; otherwise `attrs` are added.
+    Status overwrite(OpenFile* h, FileInfo& info, uint32_t attrs = 0, bool replaceAttrs = false,
+                     uint64_t alloc = 0);
     Status read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& transferred);
     // constrained: the write may not extend the file (paging I/O).
     Status write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool toEof,
                  bool constrained, size_t& transferred, FileInfo& info);
     Status setSize(OpenFile* h, uint64_t newSize, FileInfo& info);
+    // Allocation below the file size truncates the file (NTFS semantics).
+    Status setAllocation(OpenFile* h, uint64_t alloc, FileInfo& info);
+    Status setAttributes(OpenFile* h, uint32_t attrs, FileInfo& info);
     // 0 means "leave unchanged".
     Status setTimes(OpenFile* h, FileTime ctime, FileTime mtime, FileInfo& info);
     Status flush(OpenFile* h);
     Status info(OpenFile* h, FileInfo& info);
+    // Current path of an open file with the exact case stored remotely.
+    std::string pathOf(OpenFile* h);
     Status canDelete(OpenFile* h);
     // deleteFile: the handle was marked for deletion; performs the delete.
     void cleanup(OpenFile* h, bool deleteFile);
@@ -114,7 +129,8 @@ private:
     void fillInfoLocked(const Node* n, FileInfo& info) const;
     void detachLocked(const NodePtr& n);
     void cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n);
-    void scheduleLocked(const NodePtr& n, int delayMs);
+    // Returns true when the node was not queued before.
+    bool scheduleLocked(const NodePtr& n, int delayMs);
 
     // Data plane helpers; caller holds n->io.
     Status ensureFileOpen(const NodePtr& n);

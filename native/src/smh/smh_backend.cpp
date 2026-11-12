@@ -71,11 +71,20 @@ FileTime parseIsoTime(const std::string& s) {
     return unixMsToFileTime(secs * 1000 + ms);
 }
 
+// Strips quotes and a weak-validator prefix: W/"abc" -> abc
+std::string bareEtag(std::string e) {
+    if (e.rfind("W/", 0) == 0) e = e.substr(2);
+    if (e.size() >= 2 && e.front() == '"' && e.back() == '"') e = e.substr(1, e.size() - 2);
+    return e;
+}
+
+// The object storage returns the same ETag on (ranged) downloads as the
+// listing reports, so it doubles as a content check for every read.
 std::string versionOf(const nlohmann::json& j) {
+    std::string etag = bareEtag(toStr(j, "eTag"));
+    if (!etag.empty()) return "etag:" + etag;
     std::string crc = toStr(j, "crc64");
     if (!crc.empty()) return "crc64:" + crc;
-    std::string etag = toStr(j, "eTag");
-    if (!etag.empty()) return "etag:" + etag;
     return "mt:" + toStr(j, "modificationTime") + ":" + toStr(j, "size");
 }
 
@@ -268,6 +277,12 @@ Status SmhBackend::read(const std::string& path, const std::string& version, uin
             return Status::Unknown;
         }
         if (resp.sinkLen != len) return Status::Conflict;  // object is shorter than we believed
+        if (verifyReads && version.rfind("etag:", 0) == 0) {
+            auto it = resp.headers.find("etag");
+            if (it != resp.headers.end() && !it->second.empty() &&
+                bareEtag(it->second) != version.substr(5))
+                return Status::Conflict;  // content changed since the listing
+        }
         if (verifyReads && version.rfind("crc64:", 0) == 0) {
             auto it = resp.headers.find("x-cos-hash-crc64ecma");
             if (it != resp.headers.end() && !it->second.empty() &&

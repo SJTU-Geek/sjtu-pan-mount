@@ -304,6 +304,22 @@ static void testDelete() {
 
     CHECK_ST(f.del("/d"), Status::NotEmpty);
     CHECK(f.be->exists("/d/inner.txt"));
+    {
+        // FILE_DELETE_ON_CLOSE: cleanup(delete) arrives without canDelete.
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        CHECK_ST(f.vfs->open("/d", h, fi), Status::Ok);
+        f.vfs->cleanup(h, true);
+        f.vfs->close(h);
+        CHECK(f.be->exists("/d") && f.be->exists("/d/inner.txt"));
+        CHECK_ST(f.vfs->getInfo("/d/inner.txt", fi), Status::Ok);
+        // Same when the server cannot be asked: keep the folder.
+        f.be->failNext("list", Status::Network);
+        CHECK_ST(f.vfs->open("/e", h, fi), Status::Ok);
+        f.vfs->cleanup(h, true);
+        f.vfs->close(h);
+        CHECK(f.be->exists("/e"));
+    }
     CHECK_ST(f.del("/d/inner.txt"), Status::Ok);
     CHECK_ST(f.del("/d"), Status::Ok);
     CHECK(!f.be->exists("/d"));
@@ -605,6 +621,72 @@ static void testJournalRecovery() {
     }
 }
 
+static void testUploadEvents() {
+    Fixture f(150);
+    CHECK_ST(f.writeNew("/ev.txt", "one"), Status::Ok);
+    // Re-opening and closing a dirty file (Explorer, antivirus, editors) must
+    // not announce it again.
+    for (int i = 0; i < 5; i++) CHECK(f.readAll("/ev.txt") == "one");
+    CHECK(f.idle());
+    CHECK(f.remote("/ev.txt") == "one");
+    std::lock_guard<std::mutex> g(f.evMu);
+    int queued = 0, done = 0;
+    size_t lastPending = 99;
+    for (auto& e : f.events) {
+        if (e.type == "uploadQueued") {
+            queued++;
+            CHECK(e.pending == 1);
+        }
+        if (e.type == "uploadDone") {
+            done++;
+            lastPending = e.pending;
+        }
+    }
+    CHECK(queued == 1 && done == 1 && lastPending == 0);
+}
+
+static void testSessionAttributes() {
+    Fixture f;
+    f.be->put("/r.txt", "remote");
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/r.txt", fi), Status::Ok);
+    CHECK(!fi.hasAttrs);  // never set: host shows its default
+
+    OpenFile* h = nullptr;
+    CHECK_ST(f.vfs->create("/n.txt", false, h, fi, 0x21, 65536), Status::Ok);
+    CHECK(fi.hasAttrs && fi.attrs == 0x21 && fi.alloc == 65536 && fi.size == 0);
+    size_t n = 0;
+    CHECK_ST(f.vfs->write(h, 0, 3, "abc", false, false, n, fi), Status::Ok);
+    CHECK(fi.alloc == 65536);
+    CHECK_ST(f.vfs->setAllocation(h, 2, fi), Status::Ok);  // below size: truncates
+    CHECK(fi.size == 2);
+    CHECK_ST(f.vfs->setAttributes(h, 0x2, fi), Status::Ok);
+    f.vfs->close(h);
+    CHECK_ST(f.vfs->getInfo("/n.txt", fi), Status::Ok);
+    CHECK(fi.attrs == 0x2);
+    CHECK_ST(f.vfs->open("/n.txt", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->overwrite(h, fi, 0x20, false, 0), Status::Ok);
+    CHECK(fi.attrs == 0x22 && fi.size == 0);
+    CHECK_ST(f.vfs->overwrite(h, fi, 0x20, true, 0), Status::Ok);
+    CHECK(fi.attrs == 0x20);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.remote("/n.txt") == "");
+
+    // Replacing a file whose last handle is gone but whose file object lives
+    // on (memory mapping) must work.
+    f.be->put("/m1.txt", "one");
+    f.be->put("/m2.txt", "two");
+    f.vfs->invalidateAll();
+    OpenFile* mapped = nullptr;
+    CHECK_ST(f.vfs->open("/m2.txt", mapped, fi), Status::Ok);
+    f.vfs->cleanup(mapped, false);  // handle closed, Close not yet received
+    CHECK_ST(f.ren("/m1.txt", "/m2.txt", true), Status::Ok);
+    f.vfs->close(mapped);
+    CHECK(f.readAll("/m2.txt") == "one");
+    CHECK(f.remote("/m2.txt") == "one");
+}
+
 static void testDirectoryListing() {
     Fixture f;
     f.be->put("/b.txt", "b");
@@ -651,6 +733,8 @@ int main() {
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},
+        {"uploadEvents", testUploadEvents},
+        {"sessionAttributes", testSessionAttributes},
         {"directoryListing", testDirectoryListing},
     };
     for (auto& [name, fn] : tests) {

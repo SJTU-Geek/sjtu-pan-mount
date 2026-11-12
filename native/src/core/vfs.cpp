@@ -35,6 +35,9 @@ struct Node : std::enable_shared_from_this<Node> {
     bool deleted = false;            // detached from the tree
     bool stale = false;              // remote content changed; cache must be reset
     uint64_t gen = 0;                // bumped on every content modification
+    uint32_t attrs = 0;              // session-only, see FileInfo
+    bool hasAttrs = false;
+    uint64_t alloc = 0;
     int opens = 0;
     std::string cacheId;             // name of the local cache file ("" = none)
 
@@ -120,8 +123,15 @@ Vfs::Vfs(std::shared_ptr<IBackend> backend, VfsOptions opt,
 
 Vfs::~Vfs() { stop(); }
 
+// Never call with mu_ held.
 void Vfs::emit(const std::string& type, const std::string& path, const std::string& detail) {
-    if (onEvent_) onEvent_(Event{type, path, detail});
+    if (!onEvent_) return;
+    Event e{type, path, detail, 0};
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        e.pending = pending_.size();
+    }
+    onEvent_(e);
 }
 
 std::string Vfs::dataPath(const std::string& cacheId) const {
@@ -197,6 +207,9 @@ void Vfs::fillInfoLocked(const Node* n, FileInfo& info) const {
     info.ctime = n->ctime;
     info.mtime = n->mtime;
     info.id = n->id;
+    info.attrs = n->attrs;
+    info.hasAttrs = n->hasAttrs;
+    info.alloc = n->isDir ? 0 : n->alloc;
 }
 
 // Removes a node (and its subtree) from the tree. Handles stay usable but the
@@ -372,7 +385,8 @@ Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
     return Status::Ok;
 }
 
-Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info) {
+Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info,
+                   uint32_t attrs, uint64_t alloc) {
     if (opt_.readOnly) return Status::AccessDenied;
     std::string name = baseName(path);
     if (!validName(name)) return Status::InvalidName;
@@ -396,6 +410,9 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
     n->name = name;
     n->isDir = directory;
     n->ctime = n->mtime = nowFileTime();
+    n->attrs = attrs;
+    n->hasAttrs = true;
+    n->alloc = alloc;
     if (directory) {
         RemoteEntry e;
         s = backend_->mkdir(full, e);
@@ -446,6 +463,11 @@ Status Vfs::info(OpenFile* h, FileInfo& info) {
     std::lock_guard<std::mutex> g(mu_);
     fillInfoLocked(h->node.get(), info);
     return Status::Ok;
+}
+
+std::string Vfs::pathOf(OpenFile* h) {
+    std::lock_guard<std::mutex> g(mu_);
+    return pathOfLocked(h->node.get());
 }
 
 Status Vfs::setTimes(OpenFile* h, FileTime ctime, FileTime mtime, FileInfo& info) {
@@ -703,6 +725,7 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     n->valid.resize(blocksFor(newSize), false);
 
     std::lock_guard<std::mutex> g(mu_);
+    if (newSize < n->size) n->alloc = 0;  // shrinking also gives up preallocation
     n->size = newSize;
     n->mtime = nowFileTime();
     n->dirty = true;
@@ -711,7 +734,8 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     return Status::Ok;
 }
 
-Status Vfs::overwrite(OpenFile* h, FileInfo& info) {
+Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceAttrs,
+                     uint64_t alloc) {
     if (opt_.readOnly) return Status::AccessDenied;
     NodePtr n = h->node;
     if (n->isDir) return Status::IsDirectory;
@@ -731,7 +755,38 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info) {
     }
     n->size = 0;
     n->mtime = nowFileTime();
+    n->attrs = replaceAttrs ? attrs : (n->attrs | attrs);
+    n->hasAttrs = true;
+    n->alloc = alloc;
     fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::setAllocation(OpenFile* h, uint64_t alloc, FileInfo& info) {
+    NodePtr n = h->node;
+    if (n->isDir) return Status::IsDirectory;
+    uint64_t size;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        size = n->size;
+    }
+    if (alloc < size) {
+        Status s = setSize(h, alloc, info);
+        if (s != Status::Ok) return s;
+    }
+    std::lock_guard<std::mutex> g(mu_);
+    n->alloc = alloc;
+    fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::setAttributes(OpenFile* h, uint32_t attrs, FileInfo& info) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    std::lock_guard<std::mutex> g(mu_);
+    Node* n = h->node.get();
+    n->attrs = attrs;
+    n->hasAttrs = true;
+    fillInfoLocked(n, info);
     return Status::Ok;
 }
 
@@ -907,10 +962,11 @@ void Vfs::recoverJournal() {
 
 // -------------------------------------------------------------- upload ----
 
-void Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
+bool Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
     n->uploadDue = Clock::now() + std::chrono::milliseconds(delayMs);
-    pending_.insert(n);
+    bool fresh = pending_.insert(n).second;
     workCv_.notify_all();
+    return fresh;
 }
 
 void Vfs::cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n) {
@@ -1043,7 +1099,7 @@ void Vfs::runUpload(const NodePtr& n) {
     if (s == Status::Ok) {
         if (done) journalRemove(cacheToForget);
         if (!conflictPath.empty()) emit("conflict", path, conflictPath);
-        else emit("uploadDone", path);
+        else if (done) emit("uploadDone", path);  // otherwise a newer version is queued
     } else if (s != Status::Cancelled) {
         emit("uploadFailed", path, statusName(s));
     }
@@ -1073,6 +1129,22 @@ Status Vfs::canDelete(OpenFile* h) {
 void Vfs::cleanup(OpenFile* h, bool deleteFile) {
     if (!deleteFile) return;
     NodePtr n = h->node;
+    if (n->isDir) {
+        // FILE_DELETE_ON_CLOSE reaches us without a CanDelete check. Like NTFS,
+        // a directory that is not empty is silently kept; so is one whose
+        // contents cannot be verified right now.
+        Status s = ensureListed(n, true);
+        std::string path;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!n->children.empty() || n->deleted) return;
+            path = pathOfLocked(n.get());
+        }
+        if (s != Status::Ok) {
+            emit("deleteFailed", path, statusName(s));
+            return;
+        }
+    }
     std::string path, cacheId;
     bool onRemote;
     NodePtr parent;
@@ -1120,13 +1192,14 @@ void Vfs::close(OpenFile* h) {
     } else if (dirty) {
         persist(n);
         std::string path;
+        bool fresh;
         {
             std::lock_guard<std::mutex> g(mu_);
             if (n->deleted || !n->dirty) return;
-            scheduleLocked(n, opt_.uploadDelayMs);
+            fresh = scheduleLocked(n, opt_.uploadDelayMs);  // re-arms the debounce timer
             path = pathOfLocked(n.get());
         }
-        emit("uploadQueued", path);
+        if (fresh) emit("uploadQueued", path);
     } else {
         maybeEvict();
     }
@@ -1167,7 +1240,9 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
     if (dest) {
         if (!replaceIfExists) return Status::Exists;
         if (dest->isDir || src->isDir) return Status::AccessDenied;
-        if (dest->opens > 0) return Status::AccessDenied;
+        // Open handles on the target are rejected by the kernel driver before
+        // we are called. File objects that only live on through a memory
+        // mapping still count in `opens` but must not block the replace.
         cancelUploadAndWait(lk, dest);
     }
 
