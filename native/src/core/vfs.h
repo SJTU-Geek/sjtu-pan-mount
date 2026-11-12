@@ -31,6 +31,7 @@ struct VfsOptions {
     uint64_t cacheLimit = 4ull << 30;     // soft limit for clean cached data
     int dirTtlMs = 10000;                 // directory listing freshness
     int uploadDelayMs = 2000;             // debounce after the last close
+    int openIdleMs = 30000;               // upload a file that stays open once unmodified this long
     int retryBaseMs = 2000;
     int retryMaxMs = 300000;
     bool readOnly = false;
@@ -114,6 +115,9 @@ public:
     Status volumeInfo(uint64_t& total, uint64_t& free);
 
     size_t pendingUploads();
+    // The volume is gone (unmounted): no handle can write any more, so files
+    // that were still open are uploaded right away.
+    void releaseHandles();
     // Blocks until the upload queue is empty; returns false on timeout.
     bool waitIdle(int timeoutMs);
     // Forces all directory listings to be refetched on next access.
@@ -131,6 +135,8 @@ private:
     void cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n);
     // Returns true when the node was not queued before.
     bool scheduleLocked(const NodePtr& n, int delayMs);
+    // Bookkeeping after a content change; mu_ held.
+    void modifiedLocked(const NodePtr& n);
 
     // Data plane helpers; caller holds n->io.
     Status ensureFileOpen(const NodePtr& n);
@@ -140,8 +146,10 @@ private:
     void markValid(Node* n, uint64_t b0, uint64_t b1);
     void dropCache(const NodePtr& n);
 
+    // Journal I/O of a node is serialised by its io mutex; see persist().
     void persist(const NodePtr& n);
-    void journalRemove(const std::string& cacheId);
+    // requireClean: keep the record if the node became dirty again meanwhile.
+    void journalForget(const NodePtr& n, bool requireClean);
     std::string dataPath(const std::string& cacheId) const;
     std::string journalPath(const std::string& cacheId) const;
     void recoverJournal();
@@ -167,6 +175,7 @@ private:
     std::condition_variable uploadCv_;
     std::condition_variable idleCv_;
     bool stopping_ = false;
+    bool unmounted_ = false;
     bool started_ = false;
     std::thread worker_;
 

@@ -35,6 +35,9 @@ struct Node : std::enable_shared_from_this<Node> {
     bool deleted = false;            // detached from the tree
     bool stale = false;              // remote content changed; cache must be reset
     uint64_t gen = 0;                // bumped on every content modification
+    Clock::time_point lastMod{};     // last content modification
+    uint64_t journaledGen = 0;       // gen / path last written to the journal
+    std::string journaledPath;
     uint32_t attrs = 0;              // session-only, see FileInfo
     bool hasAttrs = false;
     uint64_t alloc = 0;
@@ -48,6 +51,7 @@ struct Node : std::enable_shared_from_this<Node> {
 
     // ---- upload state (guarded by Vfs::mu_) ----
     bool uploading = false;
+    bool announced = false;          // uploadQueued emitted for the current queue entry
     std::atomic<bool> cancelUpload{false};
     Clock::time_point uploadDue{};
     int failures = 0;
@@ -68,6 +72,38 @@ namespace {
 uint64_t blocksFor(uint64_t size) { return (size + Vfs::kBlock - 1) / Vfs::kBlock; }
 
 fs::path u8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+// Lock files of office suites only mark "open on this machine". They are kept
+// in the local view but never uploaded (otherwise other devices would believe
+// the document is being edited).
+bool isLocalOnlyName(const std::string& name) {
+    if (name.rfind("~$", 0) == 0) return true;                                // MS Office
+    if (name.rfind(".~lock.", 0) == 0 && !name.empty() && name.back() == '#')  // LibreOffice
+        return true;
+    return false;
+}
+
+// Antivirus scanners briefly open freshly written files; Windows then refuses
+// renames and deletes with a sharing violation. Retry for up to ~2 s.
+bool robustRemove(const fs::path& p) {
+    for (int i = 0; i < 80; i++) {
+        std::error_code ec;
+        fs::remove(p, ec);
+        if (!ec) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return false;
+}
+
+bool robustRename(const fs::path& from, const fs::path& to) {
+    for (int i = 0; i < 80; i++) {
+        std::error_code ec;
+        fs::rename(from, to, ec);
+        if (!ec) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    return false;
+}
 
 bool validName(const std::string& name) {
     if (name.empty() || name == "." || name == "..") return false;
@@ -153,6 +189,7 @@ Status Vfs::start() {
     for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/journal"), ec)) {
         auto ext = e.path().extension().string();
         if (ext == ".json" || ext == ".orphan") keep.insert(e.path().stem().string());
+        else if (ext == ".tmp") robustRemove(e.path());  // interrupted write
     }
     for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/data"), ec)) {
         if (!keep.count(e.path().stem().string())) {
@@ -701,6 +738,7 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
     n->mtime = nowFileTime();
     n->dirty = true;
     n->gen++;
+    modifiedLocked(n);
     fillInfoLocked(n.get(), info);
     return Status::Ok;
 }
@@ -730,6 +768,7 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     n->mtime = nowFileTime();
     n->dirty = true;
     n->gen++;
+    modifiedLocked(n);
     fillInfoLocked(n.get(), info);
     return Status::Ok;
 }
@@ -752,6 +791,7 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     if (n->size != 0 || !n->dirty) {
         n->dirty = true;
         n->gen++;
+        modifiedLocked(n);
     }
     n->size = 0;
     n->mtime = nowFileTime();
@@ -829,7 +869,12 @@ void Vfs::dropCache(const NodePtr& n) {
     n->valid.clear();
     n->hydrateLimit = 0;
     cachedBytes_ -= n->cachedBytes.exchange(0);
-    if (!id.empty()) LocalFile::remove(dataPath(id));
+    if (id.empty()) return;
+    // The node is clean or deleted: its journal record (if any) must go with
+    // the data. journalForget may find cacheId already cleared by us.
+    robustRemove(u8(journalPath(id)));
+    robustRemove(u8(journalPath(id) + ".tmp"));
+    robustRemove(u8(dataPath(id)));
 }
 
 void Vfs::maybeEvict() {
@@ -851,19 +896,26 @@ void Vfs::maybeEvict() {
 
 // ------------------------------------------------------------- journal ----
 
+// All journal I/O of a node happens while holding its io mutex, so a delete
+// or a finished upload (journalForget) can never be overtaken by a write that
+// sampled the node's state before it. Lock order stays io -> mu_.
 void Vfs::persist(const NodePtr& n) {
+    std::lock_guard<std::mutex> io(n->io);
     json j;
-    std::string id;
+    std::string id, path;
+    uint64_t gen;
     {
-        std::lock_guard<std::mutex> io(n->io);
         std::lock_guard<std::mutex> g(mu_);
-        if (!n->dirty || n->deleted || n->cacheId.empty()) return;
+        if (!n->dirty || n->deleted || n->cacheId.empty() || isLocalOnlyName(n->name)) return;
+        path = pathOfLocked(n.get());
+        if (n->journaledGen == n->gen && n->journaledPath == path) return;  // already recorded
         id = n->cacheId;
+        gen = n->gen;
         std::string bits(n->valid.size(), '0');
         for (size_t i = 0; i < n->valid.size(); i++)
             if (n->valid[i]) bits[i] = '1';
         j = {{"cacheId", id},
-             {"path", pathOfLocked(n.get())},
+             {"path", path},
              {"size", n->size},
              {"hydrateLimit", n->hydrateLimit},
              {"ctime", n->ctime},
@@ -872,25 +924,53 @@ void Vfs::persist(const NodePtr& n) {
              {"onRemote", n->onRemote},
              {"valid", bits}};
     }
-    std::string tmp = journalPath(id) + ".tmp";
+    std::string tmp = journalPath(id) + ".tmp", text = j.dump();
+    bool ok;
     {
         std::ofstream f(u8(tmp), std::ios::binary | std::ios::trunc);
-        f << j.dump();
+        f << text;
+        ok = static_cast<bool>(f);
     }
-    std::error_code ec;
-    fs::rename(u8(tmp), u8(journalPath(id)), ec);
+    if (!ok || !robustRename(u8(tmp), u8(journalPath(id)))) {
+        // Last resort: write in place (not atomic, but better than no record).
+        std::ofstream f(u8(journalPath(id)), std::ios::binary | std::ios::trunc);
+        f << text;
+        ok = static_cast<bool>(f);
+        robustRemove(u8(tmp));
+    }
+    if (!ok) return;
+    std::lock_guard<std::mutex> g(mu_);
+    n->journaledGen = gen;
+    n->journaledPath = path;
 }
 
-void Vfs::journalRemove(const std::string& cacheId) {
-    if (!cacheId.empty()) LocalFile::remove(journalPath(cacheId));
+void Vfs::journalForget(const NodePtr& n, bool requireClean) {
+    std::lock_guard<std::mutex> io(n->io);
+    std::string id;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (requireClean && n->dirty && !n->deleted) return;  // newer content needs its record
+        id = n->cacheId;
+        n->journaledGen = 0;
+        n->journaledPath.clear();
+    }
+    if (id.empty()) return;
+    std::string path = journalPath(id);
+    if (!robustRemove(u8(path)))
+        emit("log", path, "cannot remove journal record; it would resurrect the file on restart");
+    robustRemove(u8(path + ".tmp"));
 }
 
 // Re-attaches files that were written but not uploaded before the last exit.
 void Vfs::recoverJournal() {
     std::error_code ec;
     std::vector<fs::path> files;
+    // Recovery runs on the worker thread while the volume is already in use:
+    // records written by this session (cacheId prefix) are live, not leftovers.
+    const std::string mine = sessionTag_ + "-";
     for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/journal"), ec))
-        if (e.path().extension() == ".json") files.push_back(e.path());
+        if (e.path().extension() == ".json" && e.path().stem().string().rfind(mine, 0) != 0)
+            files.push_back(e.path());
 
     for (auto& file : files) {
         json j;
@@ -962,6 +1042,25 @@ void Vfs::recoverJournal() {
 
 // -------------------------------------------------------------- upload ----
 
+void Vfs::modifiedLocked(const NodePtr& n) {
+    n->lastMod = Clock::now();
+    // Queue right away: the worker holds back files that are still open until
+    // they have been idle for openIdleMs, so long-held handles still upload.
+    if (!n->deleted && !isLocalOnlyName(n->name)) scheduleLocked(n, opt_.uploadDelayMs);
+}
+
+void Vfs::releaseHandles() {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        unmounted_ = true;
+        std::vector<NodePtr> all;
+        collectSubtree(root_, all);
+        for (auto& n : all)
+            if (n->dirty && !isLocalOnlyName(n->name) && !pending_.count(n)) scheduleLocked(n, 0);
+    }
+    workCv_.notify_all();
+}
+
 bool Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
     n->uploadDue = Clock::now() + std::chrono::milliseconds(delayMs);
     bool fresh = pending_.insert(n).second;
@@ -993,14 +1092,25 @@ void Vfs::workerLoop() {
         NodePtr pick;
         auto now = Clock::now();
         auto next = now + std::chrono::hours(1);
-        for (auto& n : pending_) {
-            if (n->uploading || n->opens > 0) continue;
-            if (n->uploadDue <= now) {
+        bool dropped = false;
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            const NodePtr& n = *it;
+            if (isLocalOnlyName(n->name)) {  // renamed to a lock-file name meanwhile
+                it = pending_.erase(it);
+                dropped = true;
+                continue;
+            }
+            auto due = n->uploadDue;
+            if (n->opens > 0 && !unmounted_)
+                due = std::max(due, n->lastMod + std::chrono::milliseconds(opt_.openIdleMs));
+            if (!n->uploading && due <= now) {
                 pick = n;
                 break;
             }
-            next = std::min(next, n->uploadDue);
+            if (!n->uploading) next = std::min(next, due);
+            ++it;
         }
+        if (dropped) idleCv_.notify_all();
         if (!pick) {
             workCv_.wait_until(lk, next);
             continue;
@@ -1055,7 +1165,6 @@ void Vfs::runUpload(const NodePtr& n) {
         s = backend_->upload(conflictPath, size, reader, none, out);
     }
 
-    std::string cacheToForget;
     bool done = false;
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -1073,8 +1182,8 @@ void Vfs::runUpload(const NodePtr& n) {
             }
             if (current) {
                 n->dirty = false;
+                n->announced = false;
                 pending_.erase(n);
-                cacheToForget = n->cacheId;
                 done = true;
                 if (!conflictPath.empty()) {
                     // Our data went to the copy; this node now mirrors the remote original.
@@ -1097,7 +1206,7 @@ void Vfs::runUpload(const NodePtr& n) {
         }
     }
     if (s == Status::Ok) {
-        if (done) journalRemove(cacheToForget);
+        if (done) journalForget(n, true);
         if (!conflictPath.empty()) emit("conflict", path, conflictPath);
         else if (done) emit("uploadDone", path);  // otherwise a newer version is queued
     } else if (s != Status::Cancelled) {
@@ -1145,7 +1254,7 @@ void Vfs::cleanup(OpenFile* h, bool deleteFile) {
             return;
         }
     }
-    std::string path, cacheId;
+    std::string path;
     bool onRemote;
     NodePtr parent;
     {
@@ -1156,11 +1265,10 @@ void Vfs::cleanup(OpenFile* h, bool deleteFile) {
         if (n->deleted) return;
         path = pathOfLocked(n.get());
         onRemote = n->onRemote;
-        cacheId = n->cacheId;
         if (n->parent) parent = n->parent->shared_from_this();  // for the failure path below
         detachLocked(n);
     }
-    journalRemove(cacheId);
+    journalForget(n, false);
     if (onRemote) {
         Status s = backend_->remove(path, n->isDir);
         if (s != Status::Ok && s != Status::NotFound) {
@@ -1192,14 +1300,16 @@ void Vfs::close(OpenFile* h) {
     } else if (dirty) {
         persist(n);
         std::string path;
-        bool fresh;
+        bool announce;
         {
             std::lock_guard<std::mutex> g(mu_);
-            if (n->deleted || !n->dirty) return;
-            fresh = scheduleLocked(n, opt_.uploadDelayMs);  // re-arms the debounce timer
+            if (n->deleted || !n->dirty || isLocalOnlyName(n->name)) return;
+            scheduleLocked(n, opt_.uploadDelayMs);  // re-arms the debounce timer
+            announce = !n->announced;
+            n->announced = true;
             path = pathOfLocked(n.get());
         }
-        if (fresh) emit("uploadQueued", path);
+        if (announce) emit("uploadQueued", path);
     } else {
         maybeEvict();
     }
@@ -1263,11 +1373,9 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
         }
     }
 
-    std::string destCache;
     std::vector<NodePtr> toPersist;
     lk.lock();
     if (dest) {
-        destCache = dest->cacheId;
         detachLocked(dest);
         if (!srcRemote && destRemote) {
             // A never-uploaded file takes over an existing remote object: the
@@ -1287,13 +1395,19 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
     {
         std::vector<NodePtr> sub;
         collectSubtree(src, sub);
-        for (auto& x : sub)
-            if (x->dirty) toPersist.push_back(x);
+        for (auto& x : sub) {
+            if (!x->dirty) continue;
+            toPersist.push_back(x);
+            // A lock-file name may have become a real one (or the reverse).
+            if (isLocalOnlyName(x->name)) pending_.erase(x);
+            else if (!pending_.count(x)) scheduleLocked(x, opt_.uploadDelayMs);
+        }
     }
     lk.unlock();
+    idleCv_.notify_all();
 
     if (dest) {
-        journalRemove(destCache);
+        journalForget(dest, false);
         dropCache(dest);
     }
     for (auto& x : toPersist) persist(x);  // journal records carry the path

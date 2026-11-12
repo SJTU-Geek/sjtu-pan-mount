@@ -2,6 +2,7 @@
 // Build (Linux):  g++ -std=c++20 -pthread -O1 -g src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -58,9 +59,12 @@ struct Fixture {
     std::mutex evMu;
     std::vector<Event> events;
 
+    int openIdleMs = 30000;
+
     explicit Fixture(int uploadDelayMs = 30, const std::string& reuseDir = "",
-                     std::shared_ptr<MemBackend> backend = nullptr) {
+                     std::shared_ptr<MemBackend> backend = nullptr, int openIdle = 30000) {
         if (backend) be = backend;
+        openIdleMs = openIdle;
         static int seq = 0;
         dir = reuseDir.empty()
                   ? (std::filesystem::temp_directory_path() /
@@ -76,6 +80,7 @@ struct Fixture {
         o.retryBaseMs = 20;
         o.retryMaxMs = 200;
         o.dirTtlMs = 3600 * 1000;  // tests refresh explicitly
+        o.openIdleMs = openIdleMs;
         vfs = std::make_unique<Vfs>(be, o, [this](const Event& e) {
             std::lock_guard<std::mutex> g(evMu);
             events.push_back(e);
@@ -142,6 +147,16 @@ struct Fixture {
         return s;
     }
     bool idle() { return vfs->waitIdle(10000); }
+    // Journal records and temp files left in the cache (must be 0 when idle).
+    int journalLeft() {
+        int n = 0;
+        std::error_code ec;
+        for (auto& e : std::filesystem::directory_iterator(dir + "/journal", ec)) {
+            (void)e;
+            n++;
+        }
+        return n;
+    }
 };
 
 static void testPartialRead() {
@@ -615,6 +630,14 @@ static void testJournalRecovery() {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         std::string expect = data;
         expect.replace(3, 3, "XYZ");
+        if (f.remote("/unsent.txt") != "unsent") {
+            std::lock_guard<std::mutex> g(f.evMu);
+            std::cerr << "  [debug] pending=" << f.vfs->pendingUploads() << " journal=" << f.journalLeft() << "\n";
+            std::error_code ec;
+            for (auto& e : std::filesystem::directory_iterator(f.dir + "/journal", ec))
+                std::cerr << "  [debug] file " << e.path().filename().string() << "\n";
+            for (auto& e : f.events) std::cerr << "  [debug] " << e.type << " " << e.path << " " << e.detail << "\n";
+        }
         CHECK(f.remote("/unsent.txt") == "unsent");
         CHECK(f.remote("/edit.bin") == expect);
         CHECK(f.sawEvent("recovered"));
@@ -687,6 +710,104 @@ static void testSessionAttributes() {
     CHECK(f.remote("/m2.txt") == "one");
 }
 
+// Every record must disappear once its file is uploaded or deleted; a leftover
+// would resurrect the file on the next start.
+static void testJournalHygiene() {
+    Fixture f(20);
+    const int N = 150;
+    for (int i = 0; i < N; i++) {
+        std::string p = "/gone-" + std::to_string(i) + ".txt";
+        CHECK_ST(f.writeNew(p, "content " + std::to_string(i)), Status::Ok);
+        CHECK_ST(f.del(p), Status::Ok);  // deleted right after the journal was written
+    }
+    for (int i = 0; i < N; i++)
+        CHECK_ST(f.writeNew("/kept-" + std::to_string(i) + ".txt", "x" + std::to_string(i)), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.journalLeft() == 0);
+    for (int i = 0; i < N; i++) CHECK(f.be->exists("/kept-" + std::to_string(i) + ".txt"));
+    CHECK(!f.be->exists("/gone-0.txt") && !f.be->exists("/gone-149.txt"));
+}
+
+static void testLocalOnlyFiles() {
+    Fixture f(20);
+    f.be->putDir("/docs");
+    CHECK_ST(f.writeNew("/docs/~$report.docx", "owner"), Status::Ok);
+    CHECK_ST(f.writeNew("/docs/.~lock.report.odt#", "lo"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.vfs->pendingUploads() == 0);
+    CHECK(!f.be->exists("/docs/~$report.docx") && !f.be->exists("/docs/.~lock.report.odt#"));
+    CHECK(f.readAll("/docs/~$report.docx") == "owner");  // still visible locally
+    CHECK(f.journalLeft() == 0);
+    CHECK_ST(f.del("/docs/~$report.docx"), Status::Ok);
+    CHECK(f.be->removeCalls.load() == 0);
+    // Renamed to a real name: now it is uploaded.
+    CHECK_ST(f.ren("/docs/.~lock.report.odt#", "/docs/real.txt", false), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/docs/real.txt") == "lo");
+    CHECK(f.be->uploadCalls.load() == 1);
+}
+
+static void testOpenFilesUpload() {
+    // A handle that stays open (editors, Win11 Notepad) must not block uploads forever.
+    Fixture f(20, "", nullptr, 300);
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->create("/held.txt", false, h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 0, 4, "v1v1", false, false, n, fi), Status::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(!f.be->exists("/held.txt"));  // still being written: wait
+    CHECK(f.idle());                    // idle for openIdleMs: uploaded while open
+    CHECK(f.remote("/held.txt") == "v1v1");
+    CHECK_ST(f.vfs->write(h, 0, 2, "V2", false, false, n, fi), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/held.txt") == "V2v1");
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.journalLeft() == 0);
+
+    // After the volume is gone, open files upload immediately.
+    Fixture g(20, "", nullptr, 3600 * 1000);
+    CHECK_ST(g.vfs->create("/at-unmount.txt", false, h, fi), Status::Ok);
+    CHECK_ST(g.vfs->write(h, 0, 3, "end", false, false, n, fi), Status::Ok);
+    OpenFile* empty = nullptr;
+    CHECK_ST(g.vfs->create("/empty-open.txt", false, empty, fi), Status::Ok);  // never written
+    CHECK(!g.vfs->waitIdle(200));
+    g.vfs->releaseHandles();
+    CHECK(g.idle());
+    CHECK(g.remote("/at-unmount.txt") == "end");
+    CHECK(g.remote("/empty-open.txt") == "");
+    g.vfs->close(h);
+    g.vfs->close(empty);
+}
+
+// Close notifications (often delayed by the cache manager) racing with deletes
+// must not leave journal records behind.
+static void testJournalRaces() {
+    Fixture f(5000);  // uploads stay pending: every close rewrites/keeps the record
+    const int N = 60;
+    std::vector<OpenFile*> late(N, nullptr);
+    for (int i = 0; i < N; i++) {
+        std::string p = "/r" + std::to_string(i);
+        CHECK_ST(f.writeNew(p, "data"), Status::Ok);
+        FileInfo fi;
+        CHECK_ST(f.vfs->open(p, late[i], fi), Status::Ok);
+        size_t n = 0;
+        CHECK_ST(f.vfs->write(late[i], 0, 1, "D", false, false, n, fi), Status::Ok);
+    }
+    std::thread closer([&] {
+        for (int i = 0; i < N; i++) f.vfs->close(late[i]);  // persists dirty nodes
+    });
+    std::thread deleter([&] {
+        for (int i = 0; i < N; i++) f.del("/r" + std::to_string(i));
+    });
+    closer.join();
+    deleter.join();
+    CHECK(f.idle());
+    CHECK(f.journalLeft() == 0);
+    CHECK(f.vfs->pendingUploads() == 0);
+}
+
 static void testDirectoryListing() {
     Fixture f;
     f.be->put("/b.txt", "b");
@@ -735,9 +856,15 @@ int main() {
         {"journalRecovery", testJournalRecovery},
         {"uploadEvents", testUploadEvents},
         {"sessionAttributes", testSessionAttributes},
+        {"journalHygiene", testJournalHygiene},
+        {"localOnlyFiles", testLocalOnlyFiles},
+        {"openFilesUpload", testOpenFilesUpload},
+        {"journalRaces", testJournalRaces},
         {"directoryListing", testDirectoryListing},
     };
+    const char* only = std::getenv("PANFS_TEST");  // run a single test by name
     for (auto& [name, fn] : tests) {
+        if (only && *only && std::string(only) != name) continue;
         g_current = name;
         int before = g_failed;
         fn();

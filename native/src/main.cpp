@@ -215,6 +215,7 @@ int wmain(int argc, wchar_t** argv) {
             emitJson({{"event", "mounted"}, {"mountPoint", wideToUtf8(mp.data(), mp.size())}});
             WaitForSingleObject(g_stopEvent, INFINITE);
             host.unmount();  // no new writes can arrive after this
+            vfs.releaseHandles();
         }
     }
     if (rc == 0) {
