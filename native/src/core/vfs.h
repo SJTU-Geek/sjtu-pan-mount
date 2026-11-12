@@ -1,0 +1,162 @@
+// The semantics layer: turns whole-object cloud storage into a file system with
+// partial reads, random writes, overwrite, delete and rename.
+//
+// Locking rules (important):
+//   * mu_      guards the tree and all node metadata.
+//   * Node::io guards a node's local cache file, block bitmap and hydrateLimit.
+//   * Lock order is io -> mu_. Never take io while holding mu_.
+//   * No backend (network) call is ever made while holding mu_.
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "backend.h"
+#include "local_file.h"
+#include "types.h"
+
+namespace panfs {
+
+struct VfsOptions {
+    std::string cacheDir;                 // UTF-8 path; must be writable
+    uint64_t cacheLimit = 4ull << 30;     // soft limit for clean cached data
+    int dirTtlMs = 10000;                 // directory listing freshness
+    int uploadDelayMs = 2000;             // debounce after the last close
+    int retryBaseMs = 2000;
+    int retryMaxMs = 300000;
+    bool readOnly = false;
+};
+
+struct FileInfo {
+    bool isDir = false;
+    uint64_t size = 0;
+    FileTime ctime = 0;
+    FileTime mtime = 0;
+    uint64_t id = 0;
+};
+
+struct DirEntry {
+    std::string name;
+    FileInfo info;
+};
+
+// Asynchronous notifications for the UI (upload progress, failures, ...).
+struct Event {
+    std::string type;    // uploadQueued|uploadStart|uploadDone|uploadFailed|conflict|
+                         // deleteFailed|recovered|recoverFailed
+    std::string path;
+    std::string detail;
+};
+
+struct Node;
+using NodePtr = std::shared_ptr<Node>;
+
+struct OpenFile {
+    NodePtr node;
+};
+
+class Vfs {
+public:
+    static constexpr uint64_t kBlock = 1ull << 20;
+
+    Vfs(std::shared_ptr<IBackend> backend, VfsOptions opt,
+        std::function<void(const Event&)> onEvent = {});
+    ~Vfs();
+
+    Status start();
+    void stop();
+
+    Status getInfo(const std::string& path, FileInfo& info);
+    Status open(const std::string& path, OpenFile*& h, FileInfo& info);
+    Status create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info);
+    // Truncate-to-zero on an open file (CREATE_ALWAYS / TRUNCATE_EXISTING / supersede).
+    Status overwrite(OpenFile* h, FileInfo& info);
+    Status read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& transferred);
+    // constrained: the write may not extend the file (paging I/O).
+    Status write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool toEof,
+                 bool constrained, size_t& transferred, FileInfo& info);
+    Status setSize(OpenFile* h, uint64_t newSize, FileInfo& info);
+    // 0 means "leave unchanged".
+    Status setTimes(OpenFile* h, FileTime ctime, FileTime mtime, FileInfo& info);
+    Status flush(OpenFile* h);
+    Status info(OpenFile* h, FileInfo& info);
+    Status canDelete(OpenFile* h);
+    // deleteFile: the handle was marked for deletion; performs the delete.
+    void cleanup(OpenFile* h, bool deleteFile);
+    void close(OpenFile* h);
+    Status rename(OpenFile* h, const std::string& to, bool replaceIfExists);
+    // Entries sorted by name (byte order). Does not include "." / "..".
+    Status readDir(OpenFile* h, std::vector<DirEntry>& out);
+    Status volumeInfo(uint64_t& total, uint64_t& free);
+
+    size_t pendingUploads();
+    // Blocks until the upload queue is empty; returns false on timeout.
+    bool waitIdle(int timeoutMs);
+    // Forces all directory listings to be refetched on next access.
+    void invalidateAll();
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    Status resolve(const std::string& path, NodePtr& out);
+    Status ensureListed(const NodePtr& dir, bool force = false);
+    void mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced);
+    std::string pathOfLocked(const Node* n) const;
+    void fillInfoLocked(const Node* n, FileInfo& info) const;
+    void detachLocked(const NodePtr& n);
+    void cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n);
+    void scheduleLocked(const NodePtr& n, int delayMs);
+
+    // Data plane helpers; caller holds n->io.
+    Status ensureFileOpen(const NodePtr& n);
+    void applyStale(const NodePtr& n);
+    bool needsFetch(const Node* n, uint64_t block) const;
+    Status fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1);
+    void markValid(Node* n, uint64_t b0, uint64_t b1);
+    void dropCache(const NodePtr& n);
+
+    void persist(const NodePtr& n);
+    void journalRemove(const std::string& cacheId);
+    std::string dataPath(const std::string& cacheId) const;
+    std::string journalPath(const std::string& cacheId) const;
+    void recoverJournal();
+
+    void workerLoop();
+    void runUpload(const NodePtr& n);
+    void maybeEvict();
+    void emit(const std::string& type, const std::string& path, const std::string& detail = "");
+
+    std::shared_ptr<IBackend> backend_;
+    VfsOptions opt_;
+    std::function<void(const Event&)> onEvent_;
+
+    std::mutex mu_;
+    NodePtr root_;
+    uint64_t nextId_ = 2;
+    uint64_t cacheSeq_ = 0;
+    std::string sessionTag_;
+    std::set<NodePtr> pending_;
+    std::list<std::weak_ptr<Node>> cached_;
+    std::atomic<uint64_t> cachedBytes_{0};
+    std::condition_variable workCv_;
+    std::condition_variable uploadCv_;
+    std::condition_variable idleCv_;
+    bool stopping_ = false;
+    bool started_ = false;
+    std::thread worker_;
+
+    uint64_t quotaTotal_ = 0, quotaUsed_ = 0;
+    Clock::time_point quotaAt_{};
+    bool quotaValid_ = false;
+};
+
+}  // namespace panfs

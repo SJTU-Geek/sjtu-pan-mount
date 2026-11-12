@@ -1,0 +1,1228 @@
+#include "vfs.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "../../third_party/nlohmann/json.hpp"
+
+namespace panfs {
+
+using json = nlohmann::json;
+namespace fs = std::filesystem;
+
+struct Node : std::enable_shared_from_this<Node> {
+    using Clock = std::chrono::steady_clock;
+
+    // ---- identity / tree (guarded by Vfs::mu_) ----
+    uint64_t id = 0;
+    std::string name;
+    bool isDir = false;
+    Node* parent = nullptr;          // null for the root and for detached nodes
+    std::string detachedPath;        // last known path once detached
+    std::map<std::string, NodePtr> children;
+
+    // ---- metadata (guarded by Vfs::mu_) ----
+    uint64_t size = 0;
+    FileTime ctime = 0;
+    FileTime mtime = 0;
+    std::string version;             // remote version our cached data is based on
+    bool onRemote = false;           // an object exists at this path remotely
+    bool dirty = false;              // local content not yet uploaded
+    bool deleted = false;            // detached from the tree
+    bool stale = false;              // remote content changed; cache must be reset
+    uint64_t gen = 0;                // bumped on every content modification
+    int opens = 0;
+    std::string cacheId;             // name of the local cache file ("" = none)
+
+    // ---- directory listing state (guarded by Vfs::mu_) ----
+    bool listed = false;
+    Clock::time_point listedAt{};
+    uint64_t mutSeq = 0;             // bumped on every local change of children
+
+    // ---- upload state (guarded by Vfs::mu_) ----
+    bool uploading = false;
+    std::atomic<bool> cancelUpload{false};
+    Clock::time_point uploadDue{};
+    int failures = 0;
+
+    // ---- data plane (guarded by io) ----
+    std::mutex io;
+    LocalFile file;
+    std::vector<bool> valid;         // per-block: local file holds the block
+    // Remote bytes below this offset are still meaningful. Blocks that start at
+    // or beyond it never need fetching (they are local data or zeros).
+    uint64_t hydrateLimit = 0;
+    uint64_t lastReadEnd = 0;
+    std::atomic<uint64_t> cachedBytes{0};
+};
+
+namespace {
+
+uint64_t blocksFor(uint64_t size) { return (size + Vfs::kBlock - 1) / Vfs::kBlock; }
+
+fs::path u8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+bool validName(const std::string& name) {
+    if (name.empty() || name == "." || name == "..") return false;
+    if (name.size() > 765) return false;  // 255 UTF-16 units can be at most 765 UTF-8 bytes
+    for (unsigned char c : name)
+        if (c == '/' || c == 0) return false;
+    return true;
+}
+
+std::string conflictName(const std::string& path) {
+    std::time_t t = std::time(nullptr);
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char stamp[32];
+    std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+    std::string dir = parentPath(path), name = baseName(path);
+    auto dot = name.find_last_of('.');
+    std::string stem = (dot == std::string::npos || dot == 0) ? name : name.substr(0, dot);
+    std::string ext = (dot == std::string::npos || dot == 0) ? "" : name.substr(dot);
+    return joinPath(dir, stem + " (冲突副本 " + stamp + ")" + ext);
+}
+
+void collectSubtree(const NodePtr& n, std::vector<NodePtr>& out) {
+    out.push_back(n);
+    for (auto& [k, c] : n->children) collectSubtree(c, out);
+}
+
+bool hasDirty(const Node* n) {
+    if (n->dirty || n->uploading) return true;
+    for (auto& [k, c] : n->children)
+        if (hasDirty(c.get())) return true;
+    return false;
+}
+
+}  // namespace
+
+Vfs::Vfs(std::shared_ptr<IBackend> backend, VfsOptions opt,
+         std::function<void(const Event&)> onEvent)
+    : backend_(std::move(backend)), opt_(std::move(opt)), onEvent_(std::move(onEvent)) {
+    root_ = std::make_shared<Node>();
+    root_->id = 1;
+    root_->isDir = true;
+    root_->onRemote = true;
+    root_->ctime = root_->mtime = nowFileTime();
+    char tag[32];
+    std::snprintf(tag, sizeof tag, "%llx", static_cast<unsigned long long>(nowFileTime()));
+    sessionTag_ = tag;
+}
+
+Vfs::~Vfs() { stop(); }
+
+void Vfs::emit(const std::string& type, const std::string& path, const std::string& detail) {
+    if (onEvent_) onEvent_(Event{type, path, detail});
+}
+
+std::string Vfs::dataPath(const std::string& cacheId) const {
+    return opt_.cacheDir + "/data/" + cacheId + ".bin";
+}
+
+std::string Vfs::journalPath(const std::string& cacheId) const {
+    return opt_.cacheDir + "/journal/" + cacheId + ".json";
+}
+
+Status Vfs::start() {
+    std::error_code ec;
+    fs::create_directories(u8(opt_.cacheDir + "/data"), ec);
+    fs::create_directories(u8(opt_.cacheDir + "/journal"), ec);
+    if (ec) return Status::IoError;
+
+    // Data files without a journal record are clean cache from an earlier run.
+    std::set<std::string> keep;
+    for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/journal"), ec)) {
+        auto ext = e.path().extension().string();
+        if (ext == ".json" || ext == ".orphan") keep.insert(e.path().stem().string());
+    }
+    for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/data"), ec)) {
+        if (!keep.count(e.path().stem().string())) {
+            std::error_code ec2;
+            fs::remove(e.path(), ec2);
+        }
+    }
+
+    std::lock_guard<std::mutex> g(mu_);
+    if (started_) return Status::Ok;
+    started_ = true;
+    stopping_ = false;
+    worker_ = std::thread([this] { workerLoop(); });
+    return Status::Ok;
+}
+
+void Vfs::stop() {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!started_) return;
+        stopping_ = true;
+        for (auto& n : pending_) n->cancelUpload = true;
+    }
+    workCv_.notify_all();
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard<std::mutex> g(mu_);
+    started_ = false;
+}
+
+// ---------------------------------------------------------------- tree ----
+
+std::string Vfs::pathOfLocked(const Node* n) const {
+    if (n == root_.get()) return "/";
+    if (!n->parent) return n->detachedPath.empty() ? "/" + n->name : n->detachedPath;
+    std::vector<const Node*> chain;
+    for (const Node* p = n; p && p != root_.get(); p = p->parent) {
+        if (!p->parent) {  // detached ancestor
+            std::string base = p->detachedPath;
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) base = joinPath(base, (*it)->name);
+            return base;
+        }
+        chain.push_back(p);
+    }
+    std::string out;
+    for (auto it = chain.rbegin(); it != chain.rend(); ++it) out += "/" + (*it)->name;
+    return out;
+}
+
+void Vfs::fillInfoLocked(const Node* n, FileInfo& info) const {
+    info.isDir = n->isDir;
+    info.size = n->isDir ? 0 : n->size;
+    info.ctime = n->ctime;
+    info.mtime = n->mtime;
+    info.id = n->id;
+}
+
+// Removes a node (and its subtree) from the tree. Handles stay usable but the
+// nodes are marked deleted and remember their last path.
+void Vfs::detachLocked(const NodePtr& n) {
+    std::string path = pathOfLocked(n.get());
+    if (n->parent) {
+        auto it = n->parent->children.find(lowerKey(n->name));
+        if (it != n->parent->children.end() && it->second == n) n->parent->children.erase(it);
+        n->parent->mutSeq++;
+    }
+    std::function<void(const NodePtr&, const std::string&)> mark =
+        [&](const NodePtr& x, const std::string& p) {
+            x->detachedPath = p;
+            x->parent = nullptr;
+            x->deleted = true;
+            x->cancelUpload = true;
+            pending_.erase(x);
+            for (auto& [k, c] : x->children) mark(c, joinPath(p, c->name));
+            x->children.clear();
+        };
+    mark(n, path);
+    idleCv_.notify_all();
+}
+
+void Vfs::mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced) {
+    auto now = Clock::now();
+    if (raced && dir->listed) {
+        // A local mutation happened while the listing was in flight; the
+        // snapshot may be older than our own change. Keep what we have and
+        // retry soon instead of risking a resurrected / vanished entry.
+        dir->listedAt = now - std::chrono::milliseconds(opt_.dirTtlMs) +
+                        std::chrono::milliseconds(1000);
+        return;
+    }
+    std::set<std::string> seen;
+    for (auto& e : ents) {
+        if (e.name.empty()) continue;
+        std::string key = lowerKey(e.name);
+        if (!seen.insert(key).second) continue;  // case-insensitive duplicate: first wins
+        auto it = dir->children.find(key);
+        if (it != dir->children.end()) {
+            NodePtr c = it->second;
+            if (c->dirty || c->uploading) continue;  // local state wins
+            if (c->isDir != e.isDir) {
+                if (hasDirty(c.get())) continue;
+                detachLocked(c);
+                it = dir->children.end();
+            } else {
+                c->name = e.name;
+                c->onRemote = true;
+                if (!c->isDir && (c->version != e.version || c->size != e.size)) {
+                    c->stale = true;
+                    c->size = e.size;
+                    c->mtime = e.mtime;
+                    c->version = e.version;
+                }
+                if (c->isDir) c->mtime = e.mtime;
+                c->ctime = e.ctime;
+                continue;
+            }
+        }
+        auto n = std::make_shared<Node>();
+        n->id = nextId_++;
+        n->name = e.name;
+        n->isDir = e.isDir;
+        n->parent = dir.get();
+        n->size = e.size;
+        n->ctime = e.ctime;
+        n->mtime = e.mtime;
+        n->version = e.version;
+        n->onRemote = true;
+        dir->children[key] = n;
+    }
+    if (!raced) {
+        std::vector<NodePtr> gone;
+        for (auto& [k, c] : dir->children)
+            if (!seen.count(k)) gone.push_back(c);
+        for (auto& c : gone) {
+            if (hasDirty(c.get())) {
+                // Removed remotely while we hold unsaved changes: keep ours,
+                // it will be uploaded as a new object.
+                if (!c->isDir) c->onRemote = false;
+                continue;
+            }
+            uint64_t seq = dir->mutSeq;
+            detachLocked(c);
+            dir->mutSeq = seq;  // a merge is not a local mutation
+        }
+    }
+    dir->listed = true;
+    dir->listedAt = now;
+}
+
+Status Vfs::ensureListed(const NodePtr& dir, bool force) {
+    for (int attempt = 0; attempt < 3; attempt++) {
+        std::string path;
+        uint64_t seq;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (!dir->isDir) return Status::NotDirectory;
+            if (dir->deleted) return Status::NotFound;
+            if (!force && dir->listed &&
+                Clock::now() - dir->listedAt < std::chrono::milliseconds(opt_.dirTtlMs))
+                return Status::Ok;
+            path = pathOfLocked(dir.get());
+            seq = dir->mutSeq;
+        }
+        std::vector<RemoteEntry> ents;
+        Status s = backend_->list(path, ents);
+        if (s != Status::Ok) return s;
+        std::lock_guard<std::mutex> g(mu_);
+        bool raced = dir->mutSeq != seq;
+        if (raced && !dir->listed && attempt < 2) continue;  // nothing to fall back on: retry
+        mergeListing(dir, ents, raced && attempt < 2);
+        return Status::Ok;
+    }
+    return Status::Ok;
+}
+
+Status Vfs::resolve(const std::string& path, NodePtr& out) {
+    auto parts = splitPath(path);
+    NodePtr cur;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        cur = root_;
+    }
+    for (size_t i = 0; i < parts.size(); i++) {
+        bool last = i + 1 == parts.size();
+        if (!cur->isDir) return Status::PathNotFound;
+        Status s = ensureListed(cur);
+        if (s == Status::NotFound) return Status::PathNotFound;
+        if (s != Status::Ok) return s;
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = cur->children.find(lowerKey(parts[i]));
+        if (it == cur->children.end()) return last ? Status::NotFound : Status::PathNotFound;
+        cur = it->second;
+    }
+    out = cur;
+    return Status::Ok;
+}
+
+void Vfs::invalidateAll() {
+    std::lock_guard<std::mutex> g(mu_);
+    std::vector<NodePtr> all;
+    collectSubtree(root_, all);
+    for (auto& n : all) n->listedAt = Clock::time_point{};
+    for (auto& n : all)
+        if (n->isDir && n->listed) n->listedAt = Clock::now() - std::chrono::hours(24);
+    quotaValid_ = false;
+}
+
+// ----------------------------------------------------------- namespace ----
+
+Status Vfs::getInfo(const std::string& path, FileInfo& info) {
+    NodePtr n;
+    Status s = resolve(path, n);
+    if (s != Status::Ok) return s;
+    std::lock_guard<std::mutex> g(mu_);
+    fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
+    NodePtr n;
+    Status s = resolve(path, n);
+    if (s != Status::Ok) return s;
+    std::lock_guard<std::mutex> g(mu_);
+    if (n->deleted) return Status::NotFound;
+    n->opens++;
+    fillInfoLocked(n.get(), info);
+    h = new OpenFile{n};
+    return Status::Ok;
+}
+
+Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    std::string name = baseName(path);
+    if (!validName(name)) return Status::InvalidName;
+
+    NodePtr parent;
+    Status s = resolve(parentPath(path), parent);
+    if (s == Status::NotFound) s = Status::PathNotFound;
+    if (s != Status::Ok) return s;
+    if (!parent->isDir) return Status::PathNotFound;
+    s = ensureListed(parent);
+    if (s != Status::Ok) return s == Status::NotFound ? Status::PathNotFound : s;
+
+    std::string key = lowerKey(name), full;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (parent->children.count(key)) return Status::Exists;
+        full = joinPath(pathOfLocked(parent.get()), name);
+    }
+
+    auto n = std::make_shared<Node>();
+    n->name = name;
+    n->isDir = directory;
+    n->ctime = n->mtime = nowFileTime();
+    if (directory) {
+        RemoteEntry e;
+        s = backend_->mkdir(full, e);
+        if (s != Status::Ok) {
+            std::lock_guard<std::mutex> g(mu_);
+            parent->listedAt = Clock::time_point{};  // our view was wrong: refetch
+            return s;
+        }
+        n->onRemote = true;
+        n->listed = true;  // freshly created, known to be empty
+        n->listedAt = Clock::now();
+        if (e.ctime) n->ctime = e.ctime;
+        if (e.mtime) n->mtime = e.mtime;
+    } else {
+        // Files are created locally and uploaded after the last handle closes.
+        n->dirty = true;
+        n->gen = 1;
+    }
+
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (parent->deleted) return Status::PathNotFound;
+        if (parent->children.count(key)) return Status::Exists;
+        n->id = nextId_++;
+        n->parent = parent.get();
+        n->opens = 1;
+        parent->children[key] = n;
+        parent->mutSeq++;
+        fillInfoLocked(n.get(), info);
+    }
+
+    if (!directory) {
+        std::unique_lock<std::mutex> io(n->io);
+        s = ensureFileOpen(n);
+        io.unlock();
+        if (s != Status::Ok) {
+            std::lock_guard<std::mutex> g(mu_);
+            n->opens = 0;
+            detachLocked(n);
+            return s;
+        }
+    }
+    h = new OpenFile{n};
+    return Status::Ok;
+}
+
+Status Vfs::info(OpenFile* h, FileInfo& info) {
+    std::lock_guard<std::mutex> g(mu_);
+    fillInfoLocked(h->node.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::setTimes(OpenFile* h, FileTime ctime, FileTime mtime, FileInfo& info) {
+    // The remote API cannot store timestamps; they are kept for this session so
+    // that tools which set them (copy, extract) keep working.
+    std::lock_guard<std::mutex> g(mu_);
+    Node* n = h->node.get();
+    if (ctime) n->ctime = ctime;
+    if (mtime) n->mtime = mtime;
+    fillInfoLocked(n, info);
+    return Status::Ok;
+}
+
+Status Vfs::readDir(OpenFile* h, std::vector<DirEntry>& out) {
+    NodePtr n = h->node;
+    if (!n->isDir) return Status::NotDirectory;
+    Status s = ensureListed(n);
+    if (s != Status::Ok) return s;
+    std::lock_guard<std::mutex> g(mu_);
+    out.clear();
+    out.reserve(n->children.size());
+    for (auto& [k, c] : n->children) {
+        DirEntry e;
+        e.name = c->name;
+        fillInfoLocked(c.get(), e.info);
+        out.push_back(std::move(e));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const DirEntry& a, const DirEntry& b) { return a.name < b.name; });
+    return Status::Ok;
+}
+
+Status Vfs::volumeInfo(uint64_t& total, uint64_t& free) {
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (quotaValid_ && Clock::now() - quotaAt_ < std::chrono::seconds(60)) {
+            total = quotaTotal_;
+            free = quotaTotal_ > quotaUsed_ ? quotaTotal_ - quotaUsed_ : 0;
+            return Status::Ok;
+        }
+    }
+    uint64_t t = 0, u = 0;
+    Status s = backend_->quota(t, u);
+    std::lock_guard<std::mutex> g(mu_);
+    if (s == Status::Ok) {
+        quotaTotal_ = t;
+        quotaUsed_ = u;
+        quotaValid_ = true;
+        quotaAt_ = Clock::now();
+    } else if (!quotaValid_) {
+        return s;
+    }
+    total = quotaTotal_;
+    free = quotaTotal_ > quotaUsed_ ? quotaTotal_ - quotaUsed_ : 0;
+    return Status::Ok;
+}
+
+// ---------------------------------------------------------- data plane ----
+
+bool Vfs::needsFetch(const Node* n, uint64_t block) const {
+    if (block * kBlock >= n->hydrateLimit) return false;
+    return !(block < n->valid.size() && n->valid[block]);
+}
+
+void Vfs::markValid(Node* n, uint64_t b0, uint64_t b1) {
+    if (n->valid.size() <= b1) n->valid.resize(b1 + 1, false);
+    for (uint64_t b = b0; b <= b1; b++) n->valid[b] = true;
+}
+
+// Opens the local cache file, creating a fresh (empty) cache when the node has
+// none, and resets the cache if the remote content changed. Caller holds io.
+Status Vfs::ensureFileOpen(const NodePtr& n) {
+    std::string id;
+    uint64_t size;
+    bool fresh = false;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (n->cacheId.empty()) {
+            n->cacheId = sessionTag_ + "-" + std::to_string(++cacheSeq_);
+            fresh = true;
+            cached_.push_back(n);
+        }
+        id = n->cacheId;
+        size = n->size;
+    }
+    if (!n->file.isOpen()) {
+        Status s = n->file.open(dataPath(id));
+        if (s != Status::Ok) {
+            if (fresh) {
+                std::lock_guard<std::mutex> g(mu_);
+                n->cacheId.clear();
+            }
+            return s;
+        }
+    }
+    if (fresh) {
+        Status s = n->file.truncate(size);
+        if (s != Status::Ok) return s;
+        n->valid.assign(blocksFor(size), false);
+        n->hydrateLimit = size;
+        n->cachedBytes = 0;
+        std::lock_guard<std::mutex> g(mu_);
+        n->stale = false;
+        return Status::Ok;
+    }
+    applyStale(n);
+    return Status::Ok;
+}
+
+void Vfs::applyStale(const NodePtr& n) {
+    uint64_t size;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!n->stale) return;
+        n->stale = false;
+        if (n->dirty) return;
+        size = n->size;
+    }
+    n->file.truncate(0);  // discard old content so stale bytes can never leak
+    n->file.truncate(size);
+    n->valid.assign(blocksFor(size), false);
+    n->hydrateLimit = size;
+    cachedBytes_ -= n->cachedBytes.exchange(0);
+}
+
+Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
+    std::string path, version;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        path = pathOfLocked(n.get());
+        version = n->version;
+    }
+    std::vector<char> buf;
+    for (uint64_t b = b0; b <= b1; b++) {
+        if (!needsFetch(n.get(), b)) continue;
+        uint64_t e = b;
+        while (e + 1 <= b1 && needsFetch(n.get(), e + 1) && e - b + 1 < 8) e++;
+        uint64_t off = b * kBlock;
+        uint64_t end = std::min((e + 1) * kBlock, n->hydrateLimit);
+        size_t len = static_cast<size_t>(end - off);
+        buf.resize(len);
+        Status s = backend_->read(path, version, off, len, buf.data());
+        if (s != Status::Ok) return s;
+        s = n->file.pwrite(off, buf.data(), len);
+        if (s != Status::Ok) return s;
+        markValid(n.get(), b, e);
+        n->cachedBytes += len;
+        cachedBytes_ += len;
+        b = e;
+    }
+    return Status::Ok;
+}
+
+Status Vfs::read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& transferred) {
+    transferred = 0;
+    NodePtr n = h->node;
+    if (n->isDir) return Status::IsDirectory;
+    std::lock_guard<std::mutex> io(n->io);
+    Status s = ensureFileOpen(n);
+    if (s != Status::Ok) return s;
+    uint64_t size;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        size = n->size;
+    }
+    if (off >= size) return Status::EndOfFile;
+    if (len > size - off) len = static_cast<size_t>(size - off);
+    if (len == 0) return Status::Ok;
+
+    uint64_t b0 = off / kBlock, b1 = (off + len - 1) / kBlock;
+    bool miss = false;
+    for (uint64_t b = b0; b <= b1 && !miss; b++) miss = needsFetch(n.get(), b);
+    if (miss) {
+        s = fetchBlocks(n, b0, b1);
+        if (s != Status::Ok) return s;
+        // Sequential access: read ahead (best effort, errors ignored).
+        if (off == n->lastReadEnd && off != 0 && n->hydrateLimit > 0) {
+            uint64_t lastBlock = (n->hydrateLimit - 1) / kBlock;
+            if (b1 < lastBlock) fetchBlocks(n, b1 + 1, std::min(b1 + 3, lastBlock));
+        }
+    }
+    s = n->file.pread(off, buf, len);
+    if (s != Status::Ok) return s;
+    n->lastReadEnd = off + len;
+    transferred = len;
+    return Status::Ok;
+}
+
+Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool toEof,
+                  bool constrained, size_t& transferred, FileInfo& info) {
+    transferred = 0;
+    if (opt_.readOnly) return Status::AccessDenied;
+    NodePtr n = h->node;
+    if (n->isDir) return Status::IsDirectory;
+    std::lock_guard<std::mutex> io(n->io);
+    Status s = ensureFileOpen(n);
+    if (s != Status::Ok) return s;
+    uint64_t size;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        size = n->size;
+    }
+    if (toEof) off = size;
+    if (constrained) {
+        if (off >= size) len = 0;
+        else if (len > size - off) len = static_cast<size_t>(size - off);
+    }
+    if (len == 0) {
+        std::lock_guard<std::mutex> g(mu_);
+        fillInfoLocked(n.get(), info);
+        return Status::Ok;
+    }
+
+    // Blocks only partially covered by this write need their remote content
+    // first (read-modify-write); fully covered blocks are never downloaded.
+    uint64_t b0 = off / kBlock, b1 = (off + len - 1) / kBlock;
+    for (uint64_t b : {b0, b1}) {
+        if (!needsFetch(n.get(), b)) continue;
+        uint64_t bs = b * kBlock, be = std::min((b + 1) * kBlock, n->hydrateLimit);
+        if (off <= bs && off + len >= be) continue;
+        s = fetchBlocks(n, b, b);
+        if (s != Status::Ok) return s;
+    }
+    s = n->file.pwrite(off, buf, len);
+    if (s != Status::Ok) return s;
+    markValid(n.get(), b0, b1);
+    transferred = len;
+
+    std::lock_guard<std::mutex> g(mu_);
+    if (off + len > n->size) n->size = off + len;
+    n->mtime = nowFileTime();
+    n->dirty = true;
+    n->gen++;
+    fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    NodePtr n = h->node;
+    if (n->isDir) return Status::IsDirectory;
+    std::lock_guard<std::mutex> io(n->io);
+    Status s = ensureFileOpen(n);
+    if (s != Status::Ok) return s;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (n->size == newSize) {
+            fillInfoLocked(n.get(), info);
+            return Status::Ok;
+        }
+    }
+    s = n->file.truncate(newSize);
+    if (s != Status::Ok) return s;
+    if (newSize < n->hydrateLimit) n->hydrateLimit = newSize;
+    n->valid.resize(blocksFor(newSize), false);
+
+    std::lock_guard<std::mutex> g(mu_);
+    n->size = newSize;
+    n->mtime = nowFileTime();
+    n->dirty = true;
+    n->gen++;
+    fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::overwrite(OpenFile* h, FileInfo& info) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    NodePtr n = h->node;
+    if (n->isDir) return Status::IsDirectory;
+    std::lock_guard<std::mutex> io(n->io);
+    Status s = ensureFileOpen(n);
+    if (s != Status::Ok) return s;
+    s = n->file.truncate(0);
+    if (s != Status::Ok) return s;
+    n->valid.clear();
+    n->hydrateLimit = 0;  // the old remote content is irrelevant from now on
+    cachedBytes_ -= n->cachedBytes.exchange(0);
+
+    std::lock_guard<std::mutex> g(mu_);
+    if (n->size != 0 || !n->dirty) {
+        n->dirty = true;
+        n->gen++;
+    }
+    n->size = 0;
+    n->mtime = nowFileTime();
+    fillInfoLocked(n.get(), info);
+    return Status::Ok;
+}
+
+Status Vfs::flush(OpenFile* h) {
+    if (!h) return Status::Ok;  // volume flush
+    NodePtr n = h->node;
+    if (n->isDir) return Status::Ok;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (!n->dirty) return Status::Ok;
+    }
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        if (n->file.isOpen()) {
+            Status s = n->file.sync();
+            if (s != Status::Ok) return s;
+        }
+    }
+    // Durability contract: flushed data survives a crash in the local journal
+    // and is uploaded asynchronously.
+    persist(n);
+    return Status::Ok;
+}
+
+void Vfs::dropCache(const NodePtr& n) {
+    std::lock_guard<std::mutex> io(n->io);
+    std::string id;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        // Re-check under both locks: only idle, clean (or deleted) nodes lose their cache.
+        if (!n->deleted && (n->opens > 0 || n->dirty || n->uploading)) return;
+        id = n->cacheId;
+        n->cacheId.clear();
+        cached_.remove_if([&](const std::weak_ptr<Node>& w) {
+            auto p = w.lock();
+            return !p || p == n;
+        });
+    }
+    n->file.close();
+    n->valid.clear();
+    n->hydrateLimit = 0;
+    cachedBytes_ -= n->cachedBytes.exchange(0);
+    if (!id.empty()) LocalFile::remove(dataPath(id));
+}
+
+void Vfs::maybeEvict() {
+    if (cachedBytes_.load() <= opt_.cacheLimit) return;
+    std::vector<NodePtr> victims;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        uint64_t excess = cachedBytes_.load() - opt_.cacheLimit, freed = 0;
+        for (auto& w : cached_) {
+            auto n = w.lock();
+            if (!n || n->opens > 0 || n->dirty || n->uploading) continue;
+            victims.push_back(n);
+            freed += n->cachedBytes.load();
+            if (freed >= excess) break;
+        }
+    }
+    for (auto& v : victims) dropCache(v);
+}
+
+// ------------------------------------------------------------- journal ----
+
+void Vfs::persist(const NodePtr& n) {
+    json j;
+    std::string id;
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        std::lock_guard<std::mutex> g(mu_);
+        if (!n->dirty || n->deleted || n->cacheId.empty()) return;
+        id = n->cacheId;
+        std::string bits(n->valid.size(), '0');
+        for (size_t i = 0; i < n->valid.size(); i++)
+            if (n->valid[i]) bits[i] = '1';
+        j = {{"cacheId", id},
+             {"path", pathOfLocked(n.get())},
+             {"size", n->size},
+             {"hydrateLimit", n->hydrateLimit},
+             {"ctime", n->ctime},
+             {"mtime", n->mtime},
+             {"version", n->version},
+             {"onRemote", n->onRemote},
+             {"valid", bits}};
+    }
+    std::string tmp = journalPath(id) + ".tmp";
+    {
+        std::ofstream f(u8(tmp), std::ios::binary | std::ios::trunc);
+        f << j.dump();
+    }
+    std::error_code ec;
+    fs::rename(u8(tmp), u8(journalPath(id)), ec);
+}
+
+void Vfs::journalRemove(const std::string& cacheId) {
+    if (!cacheId.empty()) LocalFile::remove(journalPath(cacheId));
+}
+
+// Re-attaches files that were written but not uploaded before the last exit.
+void Vfs::recoverJournal() {
+    std::error_code ec;
+    std::vector<fs::path> files;
+    for (auto& e : fs::directory_iterator(u8(opt_.cacheDir + "/journal"), ec))
+        if (e.path().extension() == ".json") files.push_back(e.path());
+
+    for (auto& file : files) {
+        json j;
+        try {
+            std::ifstream f(file, std::ios::binary);
+            j = json::parse(f);
+        } catch (...) {
+            fs::remove(file, ec);
+            continue;
+        }
+        std::string path = j.value("path", ""), id = j.value("cacheId", "");
+        if (path.empty() || id.empty() || !fs::exists(u8(dataPath(id)), ec)) {
+            fs::remove(file, ec);
+            continue;
+        }
+        auto orphan = [&](const std::string& why) {
+            auto to = file;
+            to.replace_extension(".orphan");
+            fs::rename(file, to, ec);
+            emit("recoverFailed", path, why + "; data kept at " + dataPath(id));
+        };
+
+        NodePtr parent;
+        Status s = resolve(parentPath(path), parent);
+        if (s == Status::NotFound || s == Status::PathNotFound || (s == Status::Ok && !parent->isDir)) {
+            orphan("parent folder no longer exists");
+            continue;
+        }
+        if (s != Status::Ok) {
+            // Transient (offline, not logged in): leave the record for the next start.
+            emit("recoverFailed", path, std::string("will retry on next start: ") + statusName(s));
+            continue;
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        std::string name = baseName(path), key = lowerKey(name);
+        auto it = parent->children.find(key);
+        if (it != parent->children.end()) {
+            if (it->second->dirty || it->second->opens > 0 || it->second->isDir) {
+                lk.unlock();
+                orphan("path is in use");
+                continue;
+            }
+            detachLocked(it->second);
+        }
+        auto n = std::make_shared<Node>();
+        n->id = nextId_++;
+        n->name = name;
+        n->parent = parent.get();
+        n->size = j.value("size", uint64_t{0});
+        n->ctime = j.value("ctime", nowFileTime());
+        n->mtime = j.value("mtime", nowFileTime());
+        n->version = j.value("version", "");
+        n->onRemote = j.value("onRemote", false);
+        n->dirty = true;
+        n->gen = 1;
+        n->cacheId = id;
+        n->hydrateLimit = j.value("hydrateLimit", uint64_t{0});
+        std::string bits = j.value("valid", "");
+        n->valid.resize(bits.size());
+        for (size_t i = 0; i < bits.size(); i++) n->valid[i] = bits[i] == '1';
+        parent->children[key] = n;
+        parent->mutSeq++;
+        cached_.push_back(n);
+        scheduleLocked(n, 0);
+        lk.unlock();
+        emit("recovered", path);
+    }
+}
+
+// -------------------------------------------------------------- upload ----
+
+void Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
+    n->uploadDue = Clock::now() + std::chrono::milliseconds(delayMs);
+    pending_.insert(n);
+    workCv_.notify_all();
+}
+
+void Vfs::cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n) {
+    if (!n->uploading) return;
+    n->cancelUpload = true;
+    uploadCv_.wait(lk, [&] { return !n->uploading; });
+}
+
+size_t Vfs::pendingUploads() {
+    std::lock_guard<std::mutex> g(mu_);
+    return pending_.size();
+}
+
+bool Vfs::waitIdle(int timeoutMs) {
+    std::unique_lock<std::mutex> lk(mu_);
+    return idleCv_.wait_for(lk, std::chrono::milliseconds(timeoutMs),
+                            [&] { return pending_.empty(); });
+}
+
+void Vfs::workerLoop() {
+    recoverJournal();
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!stopping_) {
+        NodePtr pick;
+        auto now = Clock::now();
+        auto next = now + std::chrono::hours(1);
+        for (auto& n : pending_) {
+            if (n->uploading || n->opens > 0) continue;
+            if (n->uploadDue <= now) {
+                pick = n;
+                break;
+            }
+            next = std::min(next, n->uploadDue);
+        }
+        if (!pick) {
+            workCv_.wait_until(lk, next);
+            continue;
+        }
+        pick->uploading = true;
+        pick->cancelUpload = false;
+        lk.unlock();
+        runUpload(pick);
+        lk.lock();
+    }
+}
+
+void Vfs::runUpload(const NodePtr& n) {
+    std::string path;
+    uint64_t startGen, size;
+    UploadCondition cond;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        path = pathOfLocked(n.get());
+        startGen = n->gen;
+        size = n->size;
+        if (n->onRemote) cond.expectedVersion = n->version;
+        else cond.expectAbsent = true;
+    }
+    emit("uploadStart", path, std::to_string(size));
+
+    IBackend::Reader reader = [&](uint64_t off, char* buf, size_t len) -> Status {
+        if (n->cancelUpload) return Status::Cancelled;
+        std::lock_guard<std::mutex> io(n->io);
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            // Every chunk must come from the same generation, otherwise the
+            // uploaded object would be a mix of two versions.
+            if (n->gen != startGen || n->deleted) return Status::Cancelled;
+        }
+        Status s = ensureFileOpen(n);
+        if (s != Status::Ok) return s;
+        if (len == 0) return Status::Ok;
+        s = fetchBlocks(n, off / kBlock, (off + len - 1) / kBlock);  // hydrate unmodified parts
+        if (s != Status::Ok) return s;
+        return n->file.pread(off, buf, len);
+    };
+
+    RemoteEntry out;
+    Status s = backend_->upload(path, size, reader, cond, out);
+    std::string conflictPath;
+    if (s == Status::Conflict) {
+        // Someone changed the remote file since we based our edit on it. Never
+        // overwrite silently: keep both, ours under a "conflict copy" name.
+        conflictPath = conflictName(path);
+        UploadCondition none;
+        s = backend_->upload(conflictPath, size, reader, none, out);
+    }
+
+    std::string cacheToForget;
+    bool done = false;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        n->uploading = false;
+        bool current = n->gen == startGen && !n->deleted;
+        if (s == Status::Ok) {
+            n->failures = 0;
+            if (n->parent) {
+                n->parent->mutSeq++;
+                if (!conflictPath.empty()) n->parent->listedAt = Clock::time_point{};
+            }
+            if (conflictPath.empty()) {
+                n->onRemote = true;
+                n->version = out.version;
+            }
+            if (current) {
+                n->dirty = false;
+                pending_.erase(n);
+                cacheToForget = n->cacheId;
+                done = true;
+                if (!conflictPath.empty()) {
+                    // Our data went to the copy; this node now mirrors the remote original.
+                    n->onRemote = true;
+                    n->version.clear();
+                    n->stale = true;
+                }
+            } else if (!n->deleted) {
+                scheduleLocked(n, opt_.uploadDelayMs);
+            }
+        } else if (s == Status::Cancelled) {
+            if (!n->deleted && !stopping_) scheduleLocked(n, opt_.uploadDelayMs);
+        } else {
+            n->failures++;
+            int64_t backoff = opt_.retryBaseMs;
+            for (int i = 1; i < n->failures && backoff < opt_.retryMaxMs; i++) backoff *= 2;
+            if (!isTransient(s)) backoff = opt_.retryMaxMs;  // needs user action; retry slowly
+            if (backoff > opt_.retryMaxMs) backoff = opt_.retryMaxMs;
+            if (!n->deleted) scheduleLocked(n, static_cast<int>(backoff));
+        }
+    }
+    if (s == Status::Ok) {
+        if (done) journalRemove(cacheToForget);
+        if (!conflictPath.empty()) emit("conflict", path, conflictPath);
+        else emit("uploadDone", path);
+    } else if (s != Status::Cancelled) {
+        emit("uploadFailed", path, statusName(s));
+    }
+    // Wake waiters only after the journal and events are settled.
+    uploadCv_.notify_all();
+    idleCv_.notify_all();
+    if (s == Status::Ok) maybeEvict();
+}
+
+// ------------------------------------------------- delete / rename / close ----
+
+Status Vfs::canDelete(OpenFile* h) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    NodePtr n = h->node;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (n == root_) return Status::AccessDenied;
+    }
+    if (!n->isDir) return Status::Ok;
+    // Always ask the server: a stale cache must not let a non-empty folder go.
+    Status s = ensureListed(n, true);
+    if (s != Status::Ok && s != Status::NotFound) return s;
+    std::lock_guard<std::mutex> g(mu_);
+    return n->children.empty() ? Status::Ok : Status::NotEmpty;
+}
+
+void Vfs::cleanup(OpenFile* h, bool deleteFile) {
+    if (!deleteFile) return;
+    NodePtr n = h->node;
+    std::string path, cacheId;
+    bool onRemote;
+    NodePtr parent;
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (n->deleted || n == root_) return;
+        // An in-flight upload would recreate the object after we delete it.
+        cancelUploadAndWait(lk, n);
+        if (n->deleted) return;
+        path = pathOfLocked(n.get());
+        onRemote = n->onRemote;
+        cacheId = n->cacheId;
+        if (n->parent) parent = n->parent->shared_from_this();  // for the failure path below
+        detachLocked(n);
+    }
+    journalRemove(cacheId);
+    if (onRemote) {
+        Status s = backend_->remove(path, n->isDir);
+        if (s != Status::Ok && s != Status::NotFound) {
+            // Cleanup cannot report errors to the application. Surface it to the
+            // UI and make the entry reappear instead of pretending it is gone.
+            emit("deleteFailed", path, statusName(s));
+            std::lock_guard<std::mutex> g(mu_);
+            if (parent) parent->listedAt = Clock::time_point{};
+        }
+    }
+}
+
+void Vfs::close(OpenFile* h) {
+    NodePtr n = h->node;
+    delete h;
+    bool dirty, deleted;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (--n->opens > 0) return;
+        dirty = n->dirty;
+        deleted = n->deleted;
+    }
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        n->file.close();  // reopened lazily; avoids piling up handles
+    }
+    if (deleted) {
+        dropCache(n);
+    } else if (dirty) {
+        persist(n);
+        std::string path;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (n->deleted || !n->dirty) return;
+            scheduleLocked(n, opt_.uploadDelayMs);
+            path = pathOfLocked(n.get());
+        }
+        emit("uploadQueued", path);
+    } else {
+        maybeEvict();
+    }
+}
+
+Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
+    if (opt_.readOnly) return Status::AccessDenied;
+    NodePtr src = h->node;
+    std::string toName = baseName(to);
+    if (!validName(toName)) return Status::InvalidName;
+
+    NodePtr dparent;
+    Status s = resolve(parentPath(to), dparent);
+    if (s == Status::NotFound) s = Status::PathNotFound;
+    if (s != Status::Ok) return s;
+    if (!dparent->isDir) return Status::PathNotFound;
+    s = ensureListed(dparent);
+    if (s != Status::Ok) return s == Status::NotFound ? Status::PathNotFound : s;
+
+    std::unique_lock<std::mutex> lk(mu_);
+    if (src == root_) return Status::AccessDenied;
+    if (src->deleted) return Status::NotFound;
+    for (Node* p = dparent.get(); p; p = p->parent)
+        if (p == src.get()) return Status::AccessDenied;  // into its own subtree
+
+    // Uploads address objects by path: none may be in flight for anything we move.
+    {
+        std::vector<NodePtr> sub;
+        collectSubtree(src, sub);
+        for (auto& x : sub) cancelUploadAndWait(lk, x);
+    }
+    if (src->deleted || dparent->deleted) return Status::NotFound;
+
+    std::string key = lowerKey(toName);
+    NodePtr dest;
+    if (auto it = dparent->children.find(key); it != dparent->children.end()) dest = it->second;
+    if (dest == src) dest = nullptr;  // case-only rename
+    if (dest) {
+        if (!replaceIfExists) return Status::Exists;
+        if (dest->isDir || src->isDir) return Status::AccessDenied;
+        if (dest->opens > 0) return Status::AccessDenied;
+        cancelUploadAndWait(lk, dest);
+    }
+
+    std::string from = pathOfLocked(src.get());
+    std::string toFull = joinPath(pathOfLocked(dparent.get()), toName);
+    bool srcRemote = src->onRemote;
+    bool destRemote = dest && dest->onRemote;
+    Node* sparent = src->parent;
+    lk.unlock();
+
+    if (srcRemote && from != toFull) {
+        s = backend_->move(from, toFull, src->isDir, destRemote);
+        if (s != Status::Ok) {
+            lk.lock();
+            if (sparent) sparent->listedAt = Clock::time_point{};
+            dparent->listedAt = Clock::time_point{};
+            return s;
+        }
+    }
+
+    std::string destCache;
+    std::vector<NodePtr> toPersist;
+    lk.lock();
+    if (dest) {
+        destCache = dest->cacheId;
+        detachLocked(dest);
+        if (!srcRemote && destRemote) {
+            // A never-uploaded file takes over an existing remote object: the
+            // pending upload must replace it, and a delete must remove it.
+            src->onRemote = true;
+            src->version = dest->version;
+        }
+    }
+    if (src->parent) {
+        src->parent->children.erase(lowerKey(src->name));
+        src->parent->mutSeq++;
+    }
+    src->name = toName;
+    src->parent = dparent.get();
+    dparent->children[key] = src;
+    dparent->mutSeq++;
+    {
+        std::vector<NodePtr> sub;
+        collectSubtree(src, sub);
+        for (auto& x : sub)
+            if (x->dirty) toPersist.push_back(x);
+    }
+    lk.unlock();
+
+    if (dest) {
+        journalRemove(destCache);
+        dropCache(dest);
+    }
+    for (auto& x : toPersist) persist(x);  // journal records carry the path
+    return Status::Ok;
+}
+
+}  // namespace panfs

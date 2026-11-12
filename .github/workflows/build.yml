@@ -1,0 +1,32 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  core-linux:
+    # The semantics layer is portable; run its tests with sanitizers.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test (ASan + UBSan)
+        working-directory: native
+        run: |
+          g++ -std=c++20 -pthread -O1 -g -Wall -Wextra -fsanitize=address,undefined \
+            src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests
+          ./vfs_tests
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        shell: pwsh
+        run: ./scripts/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: panfs-win-x64
+          path: dist/

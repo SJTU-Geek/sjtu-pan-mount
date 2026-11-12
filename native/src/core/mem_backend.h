@@ -1,0 +1,65 @@
+// In-memory IBackend used by the unit tests (with fault injection and counters).
+#pragma once
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <string>
+
+#include "backend.h"
+
+namespace panfs {
+
+class MemBackend : public IBackend {
+public:
+    MemBackend();
+
+    Status list(const std::string& dir, std::vector<RemoteEntry>& out) override;
+    Status read(const std::string& path, const std::string& version, uint64_t off, size_t len,
+                char* buf) override;
+    Status upload(const std::string& path, uint64_t size, const Reader& reader,
+                  const UploadCondition& cond, RemoteEntry& out) override;
+    Status mkdir(const std::string& path, RemoteEntry& out) override;
+    Status remove(const std::string& path, bool isDir) override;
+    Status move(const std::string& from, const std::string& to, bool isDir,
+                bool overwrite) override;
+    Status quota(uint64_t& totalBytes, uint64_t& usedBytes) override;
+
+    // ---- test helpers (act as "another client" changing the remote) ----
+    void put(const std::string& path, const std::string& data);
+    void putDir(const std::string& path);
+    bool exists(const std::string& path);
+    bool get(const std::string& path, std::string& data);
+    void erase(const std::string& path);
+    std::vector<std::string> paths();
+
+    // The next call of `op` ("list","read","upload","mkdir","remove","move")
+    // fails with `s`; `times` < 0 means until cleared.
+    void failNext(const std::string& op, Status s, int times = 1);
+    void clearFailures();
+
+    std::atomic<int> listCalls{0}, readCalls{0}, uploadCalls{0}, removeCalls{0}, moveCalls{0};
+    std::atomic<uint64_t> readBytes{0};
+    std::atomic<int> uploadChunkDelayMs{0};
+    uint64_t quotaTotal = 100ull << 30;
+
+private:
+    struct Obj {
+        bool isDir = false;
+        std::string data;
+        uint64_t ver = 0;
+        FileTime ctime = 0, mtime = 0;
+    };
+    struct Fault {
+        Status s;
+        int times;
+    };
+    Status fault(const std::string& op);
+    RemoteEntry entryOf(const std::string& path, const Obj& o) const;
+
+    std::mutex mu_;
+    std::map<std::string, Obj> objs_;  // key: absolute path, "/" is the root
+    std::map<std::string, Fault> faults_;
+    uint64_t nextVer_ = 1;
+};
+
+}  // namespace panfs

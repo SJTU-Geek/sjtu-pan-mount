@@ -1,0 +1,5 @@
+/build/
+/dist/
+/native/third_party/winfsp/
+*.user
+.vs/

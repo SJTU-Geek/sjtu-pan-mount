@@ -1,0 +1,480 @@
+#include "fs_host.h"
+
+#include <winfsp/winfsp.h>
+
+#include <sddl.h>
+
+#include <algorithm>
+#include <mutex>
+#include <vector>
+
+namespace panfs {
+
+std::string wideToUtf8(const wchar_t* w, size_t len) {
+    if (!len) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
+    std::string s(n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring utf8ToWide(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+namespace {
+
+// Characters that are legal in cloud names but not in Windows names are shown
+// in the Unicode private use area (same convention as WSL / Cygwin / rclone).
+const wchar_t kPrivateBase = 0xF000;
+
+bool winInvalid(wchar_t c) {
+    return c < 0x20 || c == L'\\' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
+           c == L'<' || c == L'>' || c == L'|';
+}
+
+// Remote name (UTF-8) -> name shown on Windows.
+std::wstring toWinName(const std::string& name) {
+    std::wstring w = utf8ToWide(name);
+    for (auto& c : w)
+        if (winInvalid(c)) c = static_cast<wchar_t>(kPrivateBase + c);
+    // A trailing dot or space is silently stripped by Win32; keep it addressable.
+    if (!w.empty() && (w.back() == L'.' || w.back() == L' '))
+        w.back() = static_cast<wchar_t>(kPrivateBase + w.back());
+    return w;
+}
+
+// Windows path ("\dir\file") -> core path ("/dir/file").
+std::string toCorePath(const wchar_t* path) {
+    std::wstring w(path ? path : L"");
+    for (auto& c : w) {
+        if (c == L'\\') c = L'/';
+        else if (c >= kPrivateBase && c < kPrivateBase + 0x80) c = static_cast<wchar_t>(c - kPrivateBase);
+    }
+    if (w.empty()) w = L"/";
+    return wideToUtf8(w.data(), w.size());
+}
+
+NTSTATUS toNt(Status s) {
+    switch (s) {
+        case Status::Ok: return STATUS_SUCCESS;
+        case Status::NotFound: return STATUS_OBJECT_NAME_NOT_FOUND;
+        case Status::PathNotFound: return STATUS_OBJECT_PATH_NOT_FOUND;
+        case Status::Exists: return STATUS_OBJECT_NAME_COLLISION;
+        case Status::NotEmpty: return STATUS_DIRECTORY_NOT_EMPTY;
+        case Status::AccessDenied: return STATUS_ACCESS_DENIED;
+        case Status::AuthRequired: return STATUS_ACCESS_DENIED;
+        case Status::QuotaExceeded: return STATUS_DISK_FULL;
+        case Status::Conflict: return STATUS_FILE_INVALID;  // "externally altered"
+        case Status::Network: return STATUS_NETWORK_UNREACHABLE;
+        case Status::Timeout: return STATUS_IO_TIMEOUT;
+        case Status::Busy: return STATUS_DEVICE_BUSY;
+        case Status::InvalidName: return STATUS_OBJECT_NAME_INVALID;
+        case Status::IsDirectory: return STATUS_FILE_IS_A_DIRECTORY;
+        case Status::NotDirectory: return STATUS_NOT_A_DIRECTORY;
+        case Status::Cancelled: return STATUS_CANCELLED;
+        case Status::IoError: return STATUS_UNEXPECTED_IO_ERROR;
+        case Status::DiskFull: return STATUS_DISK_FULL;
+        case Status::EndOfFile: return STATUS_END_OF_FILE;
+        case Status::InvalidParameter: return STATUS_INVALID_PARAMETER;
+        case Status::Unknown: return STATUS_UNEXPECTED_NETWORK_ERROR;
+    }
+    return STATUS_UNSUCCESSFUL;
+}
+
+struct Ctx {
+    OpenFile* h = nullptr;
+    bool isDir = false;
+    bool isRoot = false;
+    std::mutex dirMu;
+    std::vector<DirEntry> snapshot;
+    bool snapshotValid = false;
+};
+
+FsHost* hostOf(FSP_FILE_SYSTEM* fs) { return static_cast<FsHost*>(fs->UserContext); }
+
+const ULONG kAllocUnit = 4096;
+
+void fill(FsHost* host, const FileInfo& in, FSP_FSCTL_FILE_INFO* out) {
+    memset(out, 0, sizeof *out);
+    if (in.isDir) {
+        out->FileAttributes = FILE_ATTRIBUTE_DIRECTORY;
+    } else {
+        out->FileAttributes = FILE_ATTRIBUTE_ARCHIVE;
+        if (host->options().recallAttribute)
+            out->FileAttributes |= FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+    }
+    out->FileSize = in.size;
+    out->AllocationSize = (in.size + kAllocUnit - 1) / kAllocUnit * kAllocUnit;
+    out->CreationTime = in.ctime;
+    out->LastAccessTime = in.mtime;
+    out->LastWriteTime = in.mtime;
+    out->ChangeTime = in.mtime;
+    out->IndexNumber = in.id;
+}
+
+NTSTATUS GetVolumeInfo(FSP_FILE_SYSTEM* fs, FSP_FSCTL_VOLUME_INFO* vi) {
+    FsHost* host = hostOf(fs);
+    uint64_t total = 0, free = 0;
+    if (host->vfs().volumeInfo(total, free) != Status::Ok) {
+        // Explorer refuses to show a drive whose size query fails; report a
+        // placeholder instead of an error when the quota is unavailable.
+        total = 1ull << 40;
+        free = 1ull << 40;
+    }
+    vi->TotalSize = total;
+    vi->FreeSize = free;
+    const std::wstring& label = host->options().volumeLabel;
+    size_t n = std::min<size_t>(label.size(), 32);
+    memcpy(vi->VolumeLabel, label.data(), n * sizeof(WCHAR));
+    vi->VolumeLabelLength = static_cast<UINT16>(n * sizeof(WCHAR));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR name, PUINT32 attrs,
+                           PSECURITY_DESCRIPTOR sd, SIZE_T* sdSize) {
+    FsHost* host = hostOf(fs);
+    FileInfo fi;
+    Status s = host->vfs().getInfo(toCorePath(name), fi);
+    if (s != Status::Ok) return toNt(s);
+    if (attrs) {
+        FSP_FSCTL_FILE_INFO tmp;
+        fill(host, fi, &tmp);
+        *attrs = tmp.FileAttributes;
+    }
+    if (sdSize) {
+        SIZE_T need = host->securityDescriptorSize();
+        if (*sdSize < need) {
+            *sdSize = need;
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        *sdSize = need;
+        if (sd) memcpy(sd, host->securityDescriptor(), need);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32, UINT32,
+                PSECURITY_DESCRIPTOR, UINT64, PVOID* pctx, FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    bool dir = (createOptions & FILE_DIRECTORY_FILE) != 0;
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    Status s = host->vfs().create(toCorePath(name), dir, h, fi);
+    if (s != Status::Ok) return toNt(s);
+    auto* ctx = new Ctx;
+    ctx->h = h;
+    ctx->isDir = dir;
+    *pctx = ctx;
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS Open(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32, UINT32, PVOID* pctx,
+              FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    Status s = host->vfs().open(toCorePath(name), h, fi);
+    if (s != Status::Ok) return toNt(s);
+    auto* ctx = new Ctx;
+    ctx->h = h;
+    ctx->isDir = fi.isDir;
+    ctx->isRoot = name && name[0] == L'\\' && name[1] == L'\0';
+    *pctx = ctx;
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS Overwrite(FSP_FILE_SYSTEM* fs, PVOID c, UINT32, BOOLEAN, UINT64,
+                   FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    FileInfo fi;
+    Status s = host->vfs().overwrite(static_cast<Ctx*>(c)->h, fi);
+    if (s != Status::Ok) return toNt(s);
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+VOID Cleanup(FSP_FILE_SYSTEM* fs, PVOID c, PWSTR, ULONG flags) {
+    // Cleanup cannot fail. Deletion errors are surfaced through Vfs events.
+    hostOf(fs)->vfs().cleanup(static_cast<Ctx*>(c)->h, (flags & FspCleanupDelete) != 0);
+}
+
+VOID Close(FSP_FILE_SYSTEM* fs, PVOID c) {
+    auto* ctx = static_cast<Ctx*>(c);
+    hostOf(fs)->vfs().close(ctx->h);
+    delete ctx;
+}
+
+NTSTATUS Read(FSP_FILE_SYSTEM* fs, PVOID c, PVOID buffer, UINT64 offset, ULONG length,
+              PULONG transferred) {
+    size_t n = 0;
+    Status s = hostOf(fs)->vfs().read(static_cast<Ctx*>(c)->h, offset, length,
+                                      static_cast<char*>(buffer), n);
+    *transferred = static_cast<ULONG>(n);
+    return toNt(s);
+}
+
+NTSTATUS Write(FSP_FILE_SYSTEM* fs, PVOID c, PVOID buffer, UINT64 offset, ULONG length,
+               BOOLEAN toEof, BOOLEAN constrained, PULONG transferred,
+               FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    size_t n = 0;
+    FileInfo fi;
+    Status s = host->vfs().write(static_cast<Ctx*>(c)->h, offset, length,
+                                 static_cast<const char*>(buffer), toEof != 0, constrained != 0,
+                                 n, fi);
+    *transferred = static_cast<ULONG>(n);
+    if (s != Status::Ok) return toNt(s);
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS Flush(FSP_FILE_SYSTEM* fs, PVOID c, FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    if (!c) return STATUS_SUCCESS;  // volume flush
+    auto* ctx = static_cast<Ctx*>(c);
+    Status s = host->vfs().flush(ctx->h);
+    if (s != Status::Ok) return toNt(s);
+    FileInfo fi;
+    host->vfs().info(ctx->h, fi);
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GetFileInfo(FSP_FILE_SYSTEM* fs, PVOID c, FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    FileInfo fi;
+    host->vfs().info(static_cast<Ctx*>(c)->h, fi);
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SetBasicInfo(FSP_FILE_SYSTEM* fs, PVOID c, UINT32, UINT64 creationTime, UINT64,
+                      UINT64 lastWriteTime, UINT64, FSP_FSCTL_FILE_INFO* info) {
+    // Attributes are not stored remotely; accepting the call keeps copy tools working.
+    FsHost* host = hostOf(fs);
+    FileInfo fi;
+    host->vfs().setTimes(static_cast<Ctx*>(c)->h, creationTime, lastWriteTime, fi);
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SetFileSize(FSP_FILE_SYSTEM* fs, PVOID c, UINT64 newSize, BOOLEAN setAllocation,
+                     FSP_FSCTL_FILE_INFO* info) {
+    FsHost* host = hostOf(fs);
+    auto* ctx = static_cast<Ctx*>(c);
+    FileInfo fi;
+    host->vfs().info(ctx->h, fi);
+    // An allocation size only matters when it would cut the file short.
+    if (!setAllocation || newSize < fi.size) {
+        Status s = host->vfs().setSize(ctx->h, newSize, fi);
+        if (s != Status::Ok) return toNt(s);
+    }
+    fill(host, fi, info);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CanDelete(FSP_FILE_SYSTEM* fs, PVOID c, PWSTR) {
+    return toNt(hostOf(fs)->vfs().canDelete(static_cast<Ctx*>(c)->h));
+}
+
+NTSTATUS Rename(FSP_FILE_SYSTEM* fs, PVOID c, PWSTR, PWSTR newName, BOOLEAN replace) {
+    return toNt(hostOf(fs)->vfs().rename(static_cast<Ctx*>(c)->h, toCorePath(newName),
+                                         replace != 0));
+}
+
+NTSTATUS GetSecurity(FSP_FILE_SYSTEM* fs, PVOID, PSECURITY_DESCRIPTOR sd, SIZE_T* sdSize) {
+    FsHost* host = hostOf(fs);
+    SIZE_T need = host->securityDescriptorSize();
+    if (*sdSize < need) {
+        *sdSize = need;
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    *sdSize = need;
+    if (sd) memcpy(sd, host->securityDescriptor(), need);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SetSecurity(FSP_FILE_SYSTEM*, PVOID, SECURITY_INFORMATION, PSECURITY_DESCRIPTOR) {
+    return STATUS_SUCCESS;  // ACLs are not persisted
+}
+
+bool addDirInfo(FsHost* host, const std::wstring& name, const FileInfo& fi, PVOID buffer,
+                ULONG length, PULONG transferred) {
+    if (name.empty() || name.size() > 255) return true;  // not representable: skip
+    union {
+        UINT8 bytes[FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) + 256 * sizeof(WCHAR)];
+        FSP_FSCTL_DIR_INFO d;
+    } u;
+    FSP_FSCTL_DIR_INFO* d = &u.d;
+    memset(d->Padding, 0, sizeof d->Padding);
+    d->Size = static_cast<UINT16>(FIELD_OFFSET(FSP_FSCTL_DIR_INFO, FileNameBuf) +
+                                  name.size() * sizeof(WCHAR));
+    fill(host, fi, &d->FileInfo);
+    memcpy(d->FileNameBuf, name.data(), name.size() * sizeof(WCHAR));
+    return FspFileSystemAddDirInfo(d, buffer, length, transferred) != 0;
+}
+
+NTSTATUS ReadDirectory(FSP_FILE_SYSTEM* fs, PVOID c, PWSTR, PWSTR marker, PVOID buffer,
+                       ULONG length, PULONG transferred) {
+    FsHost* host = hostOf(fs);
+    auto* ctx = static_cast<Ctx*>(c);
+    std::lock_guard<std::mutex> g(ctx->dirMu);
+
+    // A fresh enumeration takes a new snapshot; continuations reuse it so that
+    // paging stays consistent while the directory changes.
+    if (!marker || !ctx->snapshotValid) {
+        Status s = host->vfs().readDir(ctx->h, ctx->snapshot);
+        if (s != Status::Ok) return toNt(s);
+        ctx->snapshotValid = true;
+    }
+
+    bool markerIsDot = marker && marker[0] == L'.' && marker[1] == L'\0';
+    bool markerIsDotDot = marker && marker[0] == L'.' && marker[1] == L'.' && marker[2] == L'\0';
+    if (!ctx->isRoot) {
+        FileInfo self;
+        host->vfs().info(ctx->h, self);
+        if (!marker && !addDirInfo(host, L".", self, buffer, length, transferred))
+            return STATUS_SUCCESS;
+        if ((!marker || markerIsDot) && !addDirInfo(host, L"..", self, buffer, length, transferred))
+            return STATUS_SUCCESS;
+    }
+
+    size_t start = 0;
+    if (marker && !((markerIsDot || markerIsDotDot) && !ctx->isRoot)) {
+        std::string m = baseName(toCorePath(marker));
+        start = std::upper_bound(ctx->snapshot.begin(), ctx->snapshot.end(), m,
+                                 [](const std::string& v, const DirEntry& e) { return v < e.name; }) -
+                ctx->snapshot.begin();
+    }
+    for (size_t i = start; i < ctx->snapshot.size(); i++) {
+        if (!addDirInfo(host, toWinName(ctx->snapshot[i].name), ctx->snapshot[i].info, buffer,
+                        length, transferred))
+            return STATUS_SUCCESS;  // buffer full; the caller comes back with a marker
+    }
+    FspFileSystemAddDirInfo(nullptr, buffer, length, transferred);  // end of directory
+    return STATUS_SUCCESS;
+}
+
+FSP_FILE_SYSTEM_INTERFACE makeInterface() {
+    FSP_FILE_SYSTEM_INTERFACE i{};
+    i.GetVolumeInfo = GetVolumeInfo;
+    i.GetSecurityByName = GetSecurityByName;
+    i.Create = Create;
+    i.Open = Open;
+    i.Overwrite = Overwrite;
+    i.Cleanup = Cleanup;
+    i.Close = Close;
+    i.Read = Read;
+    i.Write = Write;
+    i.Flush = Flush;
+    i.GetFileInfo = GetFileInfo;
+    i.SetBasicInfo = SetBasicInfo;
+    i.SetFileSize = SetFileSize;
+    i.CanDelete = CanDelete;
+    i.Rename = Rename;
+    i.GetSecurity = GetSecurity;
+    i.SetSecurity = SetSecurity;
+    i.ReadDirectory = ReadDirectory;
+    return i;
+}
+
+const FSP_FILE_SYSTEM_INTERFACE kInterface = makeInterface();
+
+}  // namespace
+
+FsHost::FsHost(Vfs& vfs, FsHostOptions opt) : vfs_(vfs), opt_(std::move(opt)) {
+    // Single-user mount: everyone who can reach the drive gets full access.
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    ULONG size = 0;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)", SDDL_REVISION_1, &sd, &size)) {
+        sd_ = sd;
+        sdSize_ = size;
+    }
+}
+
+FsHost::~FsHost() {
+    unmount();
+    if (sd_) LocalFree(sd_);
+}
+
+bool FsHost::loadWinFsp() { return NT_SUCCESS(FspLoad(nullptr)); }
+
+long FsHost::mount(std::string& error) {
+    if (!sd_) {
+        error = "cannot build security descriptor";
+        return STATUS_UNSUCCESSFUL;
+    }
+    FSP_FSCTL_VOLUME_PARAMS vp{};
+    vp.SectorSize = kAllocUnit;
+    vp.SectorsPerAllocationUnit = 1;
+    vp.MaxComponentLength = 255;
+    vp.VolumeCreationTime = nowFileTime();
+    vp.VolumeSerialNumber = static_cast<UINT32>(nowFileTime() / 10000000ull);
+    vp.FileInfoTimeout = 1000;
+    vp.CaseSensitiveSearch = 0;
+    vp.CasePreservedNames = 1;
+    vp.UnicodeOnDisk = 1;
+    vp.PersistentAcls = 0;
+    vp.ReadOnlyVolume = opt_.readOnly ? 1 : 0;
+    vp.PostCleanupWhenModifiedOnly = 1;
+    // Purge the kernel cache when the last handle goes away: remote changes
+    // become visible and Close (our upload trigger) is not delayed.
+    vp.FlushAndPurgeOnCleanup = 1;
+    vp.UmFileContextIsUserContext2 = 1;
+    wcscpy_s(vp.FileSystemName, sizeof vp.FileSystemName / sizeof(WCHAR), L"PanFS");
+
+    wchar_t device[] = L"" FSP_FSCTL_DISK_DEVICE_NAME;
+    NTSTATUS st = FspFileSystemCreate(device, &vp, &kInterface, &fs_);
+    if (!NT_SUCCESS(st)) {
+        fs_ = nullptr;
+        error = "FspFileSystemCreate failed";
+        return st;
+    }
+    fs_->UserContext = this;
+
+    if (!opt_.debugLogPath.empty()) {
+        HANDLE h = CreateFileW(opt_.debugLogPath.c_str(), FILE_APPEND_DATA,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            FspDebugLogSetHandle(h);
+            FspFileSystemSetDebugLog(fs_, static_cast<UINT32>(-1));
+        }
+    }
+
+    std::wstring mp = opt_.mountPoint;
+    st = FspFileSystemSetMountPoint(fs_, mp.empty() ? nullptr : mp.data());
+    if (!NT_SUCCESS(st)) {
+        error = "cannot use mount point (already in use?)";
+        FspFileSystemDelete(fs_);
+        fs_ = nullptr;
+        return st;
+    }
+    st = FspFileSystemStartDispatcher(fs_, opt_.threads);
+    if (!NT_SUCCESS(st)) {
+        error = "cannot start dispatcher";
+        FspFileSystemDelete(fs_);
+        fs_ = nullptr;
+        return st;
+    }
+    PWSTR actual = FspFileSystemMountPoint(fs_);
+    actualMount_ = actual ? actual : mp;
+    return STATUS_SUCCESS;
+}
+
+void FsHost::unmount() {
+    if (!fs_) return;
+    FspFileSystemStopDispatcher(fs_);
+    FspFileSystemDelete(fs_);  // also removes the mount point
+    fs_ = nullptr;
+}
+
+}  // namespace panfs

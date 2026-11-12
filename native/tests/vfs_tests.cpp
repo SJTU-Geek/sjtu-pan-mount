@@ -1,0 +1,664 @@
+// Semantics tests for the VFS layer against the in-memory backend.
+// Build (Linux):  g++ -std=c++20 -pthread -O1 -g src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/core/mem_backend.h"
+#include "../src/core/vfs.h"
+
+using namespace panfs;
+
+static int g_failed = 0;
+static std::string g_current;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            g_failed++;                                                                  \
+            std::cerr << "  FAIL [" << g_current << "] " << __FILE__ << ":" << __LINE__  \
+                      << "  " #cond "\n";                                                \
+        }                                                                                \
+    } while (0)
+
+#define CHECK_ST(expr, expected)                                                         \
+    do {                                                                                 \
+        Status _s = (expr);                                                              \
+        if (_s != (expected)) {                                                          \
+            g_failed++;                                                                  \
+            std::cerr << "  FAIL [" << g_current << "] " << __FILE__ << ":" << __LINE__  \
+                      << "  " #expr " = " << statusName(_s) << ", expected "             \
+                      << statusName(expected) << "\n";                                   \
+        }                                                                                \
+    } while (0)
+
+static const uint64_t MB = 1ull << 20;
+
+static std::string pattern(size_t n, unsigned seed = 1) {
+    std::string s(n, '\0');
+    uint32_t x = seed * 2654435761u + 12345;
+    for (size_t i = 0; i < n; i++) {
+        x = x * 1664525u + 1013904223u;
+        s[i] = static_cast<char>(x >> 24);
+    }
+    return s;
+}
+
+struct Fixture {
+    std::shared_ptr<MemBackend> be = std::make_shared<MemBackend>();
+    std::unique_ptr<Vfs> vfs;
+    std::string dir;
+    std::mutex evMu;
+    std::vector<Event> events;
+
+    explicit Fixture(int uploadDelayMs = 30, const std::string& reuseDir = "",
+                     std::shared_ptr<MemBackend> backend = nullptr) {
+        if (backend) be = backend;
+        static int seq = 0;
+        dir = reuseDir.empty()
+                  ? (std::filesystem::temp_directory_path() /
+                     ("panfs-test-" + std::to_string(nowFileTime()) + "-" + std::to_string(seq++)))
+                        .string()
+                  : reuseDir;
+        make(uploadDelayMs);
+    }
+    void make(int uploadDelayMs) {
+        VfsOptions o;
+        o.cacheDir = dir;
+        o.uploadDelayMs = uploadDelayMs;
+        o.retryBaseMs = 20;
+        o.retryMaxMs = 200;
+        o.dirTtlMs = 3600 * 1000;  // tests refresh explicitly
+        vfs = std::make_unique<Vfs>(be, o, [this](const Event& e) {
+            std::lock_guard<std::mutex> g(evMu);
+            events.push_back(e);
+        });
+        CHECK_ST(vfs->start(), Status::Ok);
+    }
+    ~Fixture() {
+        vfs.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    bool sawEvent(const std::string& type) {
+        std::lock_guard<std::mutex> g(evMu);
+        for (auto& e : events)
+            if (e.type == type) return true;
+        return false;
+    }
+    std::string remote(const std::string& path) {
+        std::string d;
+        return be->get(path, d) ? d : std::string("<missing>");
+    }
+    // Convenience wrappers
+    std::string readAll(const std::string& path) {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        if (vfs->open(path, h, fi) != Status::Ok) return "<open failed>";
+        std::string out(fi.size, '\0');
+        size_t n = 0;
+        Status s = fi.size ? vfs->read(h, 0, out.size(), out.data(), n) : Status::Ok;
+        vfs->close(h);
+        if (s != Status::Ok) return std::string("<read failed: ") + statusName(s) + ">";
+        out.resize(n);
+        return out;
+    }
+    Status writeNew(const std::string& path, const std::string& data) {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        Status s = vfs->create(path, false, h, fi);
+        if (s != Status::Ok) return s;
+        size_t n = 0;
+        if (!data.empty()) s = vfs->write(h, 0, data.size(), data.data(), false, false, n, fi);
+        vfs->cleanup(h, false);
+        vfs->close(h);
+        return s;
+    }
+    Status del(const std::string& path) {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        Status s = vfs->open(path, h, fi);
+        if (s != Status::Ok) return s;
+        s = vfs->canDelete(h);
+        vfs->cleanup(h, s == Status::Ok);
+        vfs->close(h);
+        return s;
+    }
+    Status ren(const std::string& from, const std::string& to, bool replace) {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        Status s = vfs->open(from, h, fi);
+        if (s != Status::Ok) return s;
+        s = vfs->rename(h, to, replace);
+        vfs->cleanup(h, false);
+        vfs->close(h);
+        return s;
+    }
+    bool idle() { return vfs->waitIdle(10000); }
+};
+
+static void testPartialRead() {
+    Fixture f;
+    std::string data = pattern(5 * MB + 123);
+    f.be->put("/big.bin", data);
+
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    CHECK_ST(f.vfs->open("/big.bin", h, fi), Status::Ok);
+    CHECK(fi.size == data.size() && !fi.isDir);
+
+    char buf[4096];
+    size_t n = 0;
+    CHECK_ST(f.vfs->read(h, 3 * MB + 5, 100, buf, n), Status::Ok);
+    CHECK(n == 100 && memcmp(buf, data.data() + 3 * MB + 5, 100) == 0);
+    CHECK(f.be->readBytes.load() == MB);  // exactly one block, not the whole file
+
+    uint64_t before = f.be->readBytes.load();
+    CHECK_ST(f.vfs->read(h, 3 * MB + 500, 100, buf, n), Status::Ok);
+    CHECK(f.be->readBytes.load() == before);  // served from the cache
+
+    // Read spanning a block boundary.
+    CHECK_ST(f.vfs->read(h, 2 * MB - 50, 100, buf, n), Status::Ok);
+    CHECK(n == 100 && memcmp(buf, data.data() + 2 * MB - 50, 100) == 0);
+
+    // Tail: short read at EOF, then EOF.
+    CHECK_ST(f.vfs->read(h, data.size() - 10, 4096, buf, n), Status::Ok);
+    CHECK(n == 10 && memcmp(buf, data.data() + data.size() - 10, 10) == 0);
+    CHECK_ST(f.vfs->read(h, data.size(), 10, buf, n), Status::EndOfFile);
+    CHECK_ST(f.vfs->read(h, data.size() + 999, 10, buf, n), Status::EndOfFile);
+    f.vfs->close(h);
+
+    CHECK(f.readAll("/big.bin") == data);
+    CHECK(f.vfs->pendingUploads() == 0);  // reading never dirties
+    CHECK(f.be->uploadCalls.load() == 0);
+}
+
+static void testCreateWriteUpload() {
+    Fixture f;
+    std::string data = pattern(2 * MB + 77, 2);
+    CHECK_ST(f.writeNew("/new.bin", data), Status::Ok);
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/new.bin", fi), Status::Ok);  // visible before upload
+    CHECK(fi.size == data.size());
+    CHECK(f.readAll("/new.bin") == data);
+    CHECK(f.idle());
+    CHECK(f.remote("/new.bin") == data);
+    CHECK(f.sawEvent("uploadDone"));
+
+    CHECK_ST(f.writeNew("/empty.txt", ""), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/empty.txt") == "");
+
+    OpenFile* h = nullptr;
+    CHECK_ST(f.vfs->create("/new.bin", false, h, fi), Status::Exists);
+    CHECK_ST(f.vfs->create("/NEW.BIN", false, h, fi), Status::Exists);
+    CHECK_ST(f.vfs->create("/nodir/x.txt", false, h, fi), Status::PathNotFound);
+    CHECK_ST(f.vfs->create("/new.bin/x.txt", false, h, fi), Status::PathNotFound);
+    CHECK_ST(f.vfs->open("/missing", h, fi), Status::NotFound);
+    CHECK_ST(f.vfs->open("/nodir/missing", h, fi), Status::PathNotFound);
+}
+
+static void testPartialModify() {
+    Fixture f;
+    std::string data = pattern(3 * MB + 10, 3);
+    f.be->put("/doc.bin", data);
+
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    CHECK_ST(f.vfs->open("/doc.bin", h, fi), Status::Ok);
+    size_t n = 0;
+    std::string patch = "HELLO-PATCH";
+    CHECK_ST(f.vfs->write(h, MB + 100, patch.size(), patch.data(), false, false, n, fi), Status::Ok);
+    CHECK(n == patch.size() && fi.size == data.size());
+    // Only the touched block was downloaded so far.
+    CHECK(f.be->readBytes.load() == MB);
+    // Append.
+    std::string tail = "TAIL";
+    CHECK_ST(f.vfs->write(h, 0, tail.size(), tail.data(), true, false, n, fi), Status::Ok);
+    CHECK(fi.size == data.size() + 4);
+    // Constrained write must not extend.
+    CHECK_ST(f.vfs->write(h, fi.size - 2, 10, "XXXXXXXXXX", false, true, n, fi), Status::Ok);
+    CHECK(n == 2 && fi.size == data.size() + 4);
+    CHECK_ST(f.vfs->write(h, fi.size + 5, 10, "XXXXXXXXXX", false, true, n, fi), Status::Ok);
+    CHECK(n == 0);
+    CHECK_ST(f.vfs->flush(h), Status::Ok);
+    f.vfs->close(h);
+
+    std::string expect = data;
+    expect.replace(MB + 100, patch.size(), patch);
+    expect += "TAXX";
+    CHECK(f.readAll("/doc.bin") == expect);
+    CHECK(f.idle());
+    CHECK(f.remote("/doc.bin") == expect);  // untouched blocks were hydrated for the upload
+}
+
+static void testOverwriteAndResize() {
+    Fixture f;
+    std::string data = pattern(2 * MB, 4);
+    f.be->put("/a.bin", data);
+
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/a.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->overwrite(h, fi), Status::Ok);
+    CHECK(fi.size == 0);
+    CHECK_ST(f.vfs->write(h, 0, 3, "new", false, false, n, fi), Status::Ok);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.remote("/a.bin") == "new");
+    CHECK(f.be->readBytes.load() == 0);  // overwrite never downloads the old content
+
+    // Shrink into the middle of an unfetched block, then extend: the tail must be zeros.
+    f.be->put("/b.bin", data);
+    f.vfs->invalidateAll();
+    CHECK_ST(f.vfs->open("/b.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->setSize(h, MB + 10, fi), Status::Ok);
+    CHECK_ST(f.vfs->setSize(h, MB + 20, fi), Status::Ok);
+    CHECK(fi.size == MB + 20);
+    CHECK_ST(f.vfs->setSize(h, MB + 20, fi), Status::Ok);
+    f.vfs->close(h);
+    std::string expect = data.substr(0, MB + 10) + std::string(10, '\0');
+    CHECK(f.readAll("/b.bin") == expect);
+    CHECK(f.idle());
+    CHECK(f.remote("/b.bin") == expect);
+
+    // Sparse extension by writing far beyond EOF.
+    CHECK_ST(f.writeNew("/c.bin", "abc"), Status::Ok);
+    CHECK_ST(f.vfs->open("/c.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 2 * MB + 5, 2, "zz", false, false, n, fi), Status::Ok);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    std::string c = "abc" + std::string(2 * MB + 2, '\0') + "zz";
+    CHECK(f.remote("/c.bin") == c);
+
+    // Opening and closing without changes must not upload.
+    int uploads = f.be->uploadCalls.load();
+    CHECK(f.readAll("/c.bin") == c);
+    CHECK_ST(f.vfs->open("/c.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->setTimes(h, 0, 12345, fi), Status::Ok);
+    CHECK(fi.mtime == 12345);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.be->uploadCalls.load() == uploads);
+}
+
+static void testDelete() {
+    Fixture f;
+    f.be->put("/x.txt", "x");
+    f.be->putDir("/d");
+    f.be->put("/d/inner.txt", "i");
+    f.be->putDir("/e");
+
+    CHECK_ST(f.del("/x.txt"), Status::Ok);
+    CHECK(!f.be->exists("/x.txt"));
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/x.txt", fi), Status::NotFound);
+
+    CHECK_ST(f.del("/d"), Status::NotEmpty);
+    CHECK(f.be->exists("/d/inner.txt"));
+    CHECK_ST(f.del("/d/inner.txt"), Status::Ok);
+    CHECK_ST(f.del("/d"), Status::Ok);
+    CHECK(!f.be->exists("/d"));
+
+    // The cache says /e is empty, but another client added a file meanwhile.
+    CHECK_ST(f.vfs->getInfo("/e", fi), Status::Ok);
+    f.be->put("/e/late.txt", "l");
+    CHECK_ST(f.del("/e"), Status::NotEmpty);
+    CHECK(f.be->exists("/e/late.txt"));
+
+    // A file that was never uploaded disappears without any remote call.
+    Fixture g(100000);
+    CHECK_ST(g.writeNew("/tmp.txt", "t"), Status::Ok);
+    CHECK(g.vfs->pendingUploads() == 1);
+    CHECK_ST(g.del("/tmp.txt"), Status::Ok);
+    CHECK(g.vfs->pendingUploads() == 0);
+    CHECK(g.be->removeCalls.load() == 0 && g.be->uploadCalls.load() == 0);
+
+    // Delete while still open elsewhere: reads on the other handle keep working from cache.
+    f.be->put("/open.txt", "still here");
+    f.vfs->invalidateAll();
+    OpenFile* h = nullptr;
+    CHECK_ST(f.vfs->open("/open.txt", h, fi), Status::Ok);
+    char buf[16];
+    size_t n = 0;
+    CHECK_ST(f.vfs->read(h, 0, 10, buf, n), Status::Ok);
+    CHECK_ST(f.del("/open.txt"), Status::Ok);
+    CHECK_ST(f.vfs->read(h, 0, 10, buf, n), Status::Ok);
+    CHECK(n == 10 && memcmp(buf, "still here", 10) == 0);
+    f.vfs->close(h);
+    CHECK_ST(f.vfs->getInfo("/open.txt", fi), Status::NotFound);
+
+    // Remote delete failure: reported, and the entry comes back.
+    f.be->put("/stuck.txt", "s");
+    f.vfs->invalidateAll();
+    f.be->failNext("remove", Status::Network);
+    CHECK_ST(f.del("/stuck.txt"), Status::Ok);  // Cleanup cannot fail
+    CHECK(f.sawEvent("deleteFailed"));
+    CHECK_ST(f.vfs->getInfo("/stuck.txt", fi), Status::Ok);
+}
+
+static void testRename() {
+    Fixture f;
+    f.be->put("/a.txt", "AAA");
+    f.be->put("/b.txt", "BBB");
+    f.be->putDir("/dir");
+    f.be->putDir("/dir/sub");
+    f.be->put("/dir/sub/deep.txt", "deep");
+
+    CHECK_ST(f.ren("/a.txt", "/b.txt", false), Status::Exists);
+    CHECK(f.remote("/a.txt") == "AAA" && f.remote("/b.txt") == "BBB");
+    CHECK_ST(f.ren("/a.txt", "/b.txt", true), Status::Ok);
+    CHECK(!f.be->exists("/a.txt") && f.remote("/b.txt") == "AAA");
+    CHECK(f.readAll("/b.txt") == "AAA");
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/a.txt", fi), Status::NotFound);
+
+    CHECK_ST(f.ren("/b.txt", "/dir/sub/moved.txt", false), Status::Ok);
+    CHECK(f.remote("/dir/sub/moved.txt") == "AAA");
+    CHECK_ST(f.ren("/b.txt", "/zzz.txt", false), Status::NotFound);
+    CHECK_ST(f.ren("/dir/sub/moved.txt", "/nodir/x.txt", false), Status::PathNotFound);
+
+    // Case-only rename.
+    CHECK_ST(f.ren("/dir/sub/moved.txt", "/dir/sub/Moved.TXT", false), Status::Ok);
+    std::vector<DirEntry> ents;
+    OpenFile* h = nullptr;
+    CHECK_ST(f.vfs->open("/dir/sub", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->readDir(h, ents), Status::Ok);
+    f.vfs->close(h);
+    CHECK(ents.size() == 2 && ents[0].name == "Moved.TXT" && ents[1].name == "deep.txt");
+
+    // Directory: cannot replace / be replaced, cannot move into itself.
+    CHECK_ST(f.ren("/dir/sub/deep.txt", "/dir", true), Status::AccessDenied);
+    CHECK_ST(f.ren("/dir", "/dir/sub/deep.txt", true), Status::AccessDenied);
+    CHECK_ST(f.ren("/dir", "/dir/sub/inside", false), Status::AccessDenied);
+
+    // Directory rename carries cached children and a not-yet-uploaded file along.
+    Fixture g(300);
+    g.be->putDir("/p");
+    g.be->put("/p/old.txt", "old");
+    CHECK_ST(g.writeNew("/p/fresh.txt", "fresh"), Status::Ok);
+    CHECK_ST(g.ren("/p", "/q", false), Status::Ok);
+    CHECK(g.readAll("/q/old.txt") == "old");
+    CHECK(g.readAll("/q/fresh.txt") == "fresh");
+    CHECK(g.idle());
+    CHECK(g.remote("/q/fresh.txt") == "fresh" && g.remote("/q/old.txt") == "old");
+    CHECK(!g.be->exists("/p") && !g.be->exists("/p/fresh.txt"));
+
+    // Remote failure is reported to the caller and nothing changes locally.
+    f.be->failNext("move", Status::Network);
+    CHECK_ST(f.ren("/dir/sub/deep.txt", "/top.txt", false), Status::Network);
+    CHECK(f.readAll("/dir/sub/deep.txt") == "deep");
+}
+
+// The way Office and many editors save: write a temp file, then rename it over
+// the original (optionally moving the original to a backup first).
+static void testSafeSave() {
+    Fixture f(100);
+    f.be->put("/report.docx", "version-1");
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/report.docx", fi), Status::Ok);
+
+    CHECK_ST(f.writeNew("/~tmp123.tmp", "version-2"), Status::Ok);
+    CHECK_ST(f.ren("/~tmp123.tmp", "/report.docx", true), Status::Ok);
+    CHECK(f.readAll("/report.docx") == "version-2");
+    CHECK(f.idle());
+    CHECK(f.remote("/report.docx") == "version-2");
+    CHECK(!f.be->exists("/~tmp123.tmp"));  // the temp name never reached the server
+    CHECK(!f.sawEvent("conflict"));
+
+    // Variant with a backup: original -> .bak, temp -> original, delete .bak.
+    CHECK_ST(f.writeNew("/~tmp456.tmp", "version-3"), Status::Ok);
+    CHECK_ST(f.ren("/report.docx", "/report.bak", false), Status::Ok);
+    CHECK_ST(f.ren("/~tmp456.tmp", "/report.docx", false), Status::Ok);
+    CHECK_ST(f.del("/report.bak"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/report.docx") == "version-3");
+    CHECK(!f.be->exists("/report.bak") && !f.be->exists("/~tmp456.tmp"));
+
+    // Replace, then delete before the upload ran: the remote object must go too.
+    Fixture g(100000);
+    g.be->put("/keep.txt", "old");
+    CHECK_ST(g.vfs->getInfo("/keep.txt", fi), Status::Ok);
+    CHECK_ST(g.writeNew("/t.tmp", "newer"), Status::Ok);
+    CHECK_ST(g.ren("/t.tmp", "/keep.txt", true), Status::Ok);
+    CHECK_ST(g.del("/keep.txt"), Status::Ok);
+    CHECK(!g.be->exists("/keep.txt"));
+    g.vfs->invalidateAll();
+    CHECK_ST(g.vfs->getInfo("/keep.txt", fi), Status::NotFound);
+}
+
+static void testConflict() {
+    Fixture f(100);
+    f.be->put("/shared.txt", "base");
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/shared.txt", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 0, 4, "mine", false, false, n, fi), Status::Ok);
+    f.be->put("/shared.txt", "theirs!");  // someone else saves first
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.sawEvent("conflict"));
+    CHECK(f.remote("/shared.txt") == "theirs!");  // never silently overwritten
+    int copies = 0;
+    for (auto& p : f.be->paths())
+        if (p.find("冲突副本") != std::string::npos) {
+            copies++;
+            CHECK(f.remote(p) == "mine");
+            CHECK(p.size() > 4 && p.substr(p.size() - 4) == ".txt");
+        }
+    CHECK(copies == 1);
+    CHECK(f.readAll("/shared.txt") == "theirs!");  // local view follows the remote original
+
+    // A new local file whose name was taken remotely in the meantime.
+    CHECK_ST(f.vfs->getInfo("/race.txt", fi), Status::NotFound);
+    CHECK_ST(f.vfs->create("/race.txt", false, h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 0, 5, "local", false, false, n, fi), Status::Ok);
+    f.be->put("/race.txt", "remote");
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.remote("/race.txt") == "remote");
+}
+
+static void testUploadRetry() {
+    Fixture f;
+    f.be->failNext("upload", Status::Network, 3);
+    CHECK_ST(f.writeNew("/r.txt", "retry me"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/r.txt") == "retry me");
+    CHECK(f.sawEvent("uploadFailed"));
+    CHECK(f.be->uploadCalls.load() == 4);
+
+    // Permanent failures keep the data queued instead of dropping it.
+    f.be->failNext("upload", Status::QuotaExceeded, -1);
+    CHECK_ST(f.writeNew("/q.txt", "quota"), Status::Ok);
+    CHECK(!f.vfs->waitIdle(300));
+    CHECK(f.vfs->pendingUploads() == 1);
+    CHECK(f.readAll("/q.txt") == "quota");
+    f.be->clearFailures();
+    CHECK(f.idle());
+    CHECK(f.remote("/q.txt") == "quota");
+}
+
+static void testRemoteChangeAndErrors() {
+    Fixture f;
+    f.be->put("/live.txt", "one");
+    CHECK(f.readAll("/live.txt") == "one");
+    f.be->put("/live.txt", "two-longer");
+    f.vfs->invalidateAll();
+    CHECK(f.readAll("/live.txt") == "two-longer");  // stale cache is discarded
+
+    // Changed remotely while cached listing still says "one": the read must
+    // fail rather than return a mix of versions.
+    std::string big = pattern(2 * MB, 9);
+    f.be->put("/mix.bin", big);
+    f.vfs->invalidateAll();
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    char buf[64];
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/mix.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->read(h, 0, 64, buf, n), Status::Ok);
+    f.be->put("/mix.bin", pattern(2 * MB, 10));
+    CHECK_ST(f.vfs->read(h, MB + 1, 64, buf, n), Status::Conflict);
+    f.vfs->close(h);
+
+    f.be->erase("/live.txt");
+    f.vfs->invalidateAll();
+    CHECK_ST(f.vfs->getInfo("/live.txt", fi), Status::NotFound);
+
+    f.vfs->invalidateAll();
+    f.be->failNext("list", Status::Network);
+    CHECK_ST(f.vfs->getInfo("/mix.bin", fi), Status::Network);
+    CHECK_ST(f.vfs->getInfo("/mix.bin", fi), Status::Ok);
+
+    f.be->failNext("read", Status::Timeout);
+    f.vfs->invalidateAll();
+    CHECK(f.readAll("/mix.bin") == "<read failed: Timeout>");
+    CHECK(f.readAll("/mix.bin") == pattern(2 * MB, 10));  // and it recovers
+
+    f.be->failNext("mkdir", Status::AccessDenied);
+    CHECK_ST(f.vfs->create("/newdir", true, h, fi), Status::AccessDenied);
+    CHECK_ST(f.vfs->getInfo("/newdir", fi), Status::NotFound);
+    CHECK_ST(f.vfs->create("/newdir", true, h, fi), Status::Ok);
+    CHECK(fi.isDir);
+    f.vfs->close(h);
+    CHECK(f.be->exists("/newdir"));
+    CHECK_ST(f.writeNew("/newdir/child.txt", "c"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/newdir/child.txt") == "c");
+
+    uint64_t total = 0, free = 0;
+    CHECK_ST(f.vfs->volumeInfo(total, free), Status::Ok);
+    CHECK(total == (100ull << 30) && free < total);
+}
+
+static void testWriteDuringUpload() {
+    Fixture f(10);
+    f.be->uploadChunkDelayMs = 30;
+    std::string v1 = pattern(MB, 11), v2 = pattern(MB, 12);
+    CHECK_ST(f.writeNew("/busy.bin", v1), Status::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));  // upload in flight
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/busy.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 0, v2.size(), v2.data(), false, false, n, fi), Status::Ok);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    CHECK(f.remote("/busy.bin") == v2);  // never a mix of v1 and v2
+
+    // Rename while uploading: the object must end up only at the new path.
+    CHECK_ST(f.writeNew("/moving.bin", v1), Status::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_ST(f.ren("/moving.bin", "/moved.bin", false), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/moved.bin") == v1);
+    CHECK(!f.be->exists("/moving.bin"));
+
+    // Delete while uploading: nothing may be left behind.
+    CHECK_ST(f.writeNew("/doomed.bin", v1), Status::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK_ST(f.del("/doomed.bin"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(!f.be->exists("/doomed.bin"));
+}
+
+static void testJournalRecovery() {
+    std::string dir;
+    auto be = std::make_shared<MemBackend>();
+    std::string data = pattern(MB + 5, 13);
+    be->put("/edit.bin", data);
+    {
+        Fixture f(100000, "", be);  // uploads never start in this session
+        dir = f.dir;
+        CHECK_ST(f.writeNew("/unsent.txt", "unsent"), Status::Ok);
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        size_t n = 0;
+        CHECK_ST(f.vfs->open("/edit.bin", h, fi), Status::Ok);
+        CHECK_ST(f.vfs->write(h, 3, 3, "XYZ", false, false, n, fi), Status::Ok);
+        f.vfs->close(h);
+        CHECK(f.vfs->pendingUploads() == 2);
+        f.vfs->stop();
+        f.vfs.reset();
+        f.dir = dir + "-unused";  // keep the cache dir for the next session
+    }
+    CHECK(!be->exists("/unsent.txt"));
+    {
+        Fixture f(10, dir, be);
+        for (int i = 0; i < 200 && !(be->exists("/unsent.txt") && f.vfs->pendingUploads() == 0); i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        std::string expect = data;
+        expect.replace(3, 3, "XYZ");
+        CHECK(f.remote("/unsent.txt") == "unsent");
+        CHECK(f.remote("/edit.bin") == expect);
+        CHECK(f.sawEvent("recovered"));
+    }
+}
+
+static void testDirectoryListing() {
+    Fixture f;
+    f.be->put("/b.txt", "b");
+    f.be->put("/A.txt", "a");
+    f.be->putDir("/sub");
+    CHECK_ST(f.writeNew("/local-only.txt", "l"), Status::Ok);
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    CHECK_ST(f.vfs->open("/", h, fi), Status::Ok);
+    CHECK(fi.isDir);
+    std::vector<DirEntry> ents;
+    CHECK_ST(f.vfs->readDir(h, ents), Status::Ok);
+    CHECK(ents.size() == 4);
+    CHECK(ents[0].name == "A.txt" && ents[1].name == "b.txt" && ents[2].name == "local-only.txt" &&
+          ents[3].name == "sub" && ents[3].info.isDir);
+    char buf[4];
+    size_t n = 0;
+    CHECK_ST(f.vfs->read(h, 0, 4, buf, n), Status::IsDirectory);
+    f.vfs->close(h);
+    CHECK_ST(f.vfs->getInfo("/a.TXT", fi), Status::Ok);  // case-insensitive
+    CHECK_ST(f.vfs->open("/b.txt/x", h, fi), Status::PathNotFound);
+
+    // A refresh must not drop an entry that only exists locally so far.
+    Fixture g(100000);
+    CHECK_ST(g.writeNew("/pending.txt", "p"), Status::Ok);
+    g.vfs->invalidateAll();
+    CHECK_ST(g.vfs->getInfo("/pending.txt", fi), Status::Ok);
+    int lists = g.be->listCalls.load();
+    for (int i = 0; i < 20; i++) g.vfs->getInfo("/nope" + std::to_string(i), fi);
+    CHECK(g.be->listCalls.load() == lists);  // negative lookups come from the listing cache
+}
+
+int main() {
+    std::vector<std::pair<const char*, std::function<void()>>> tests = {
+        {"partialRead", testPartialRead},
+        {"createWriteUpload", testCreateWriteUpload},
+        {"partialModify", testPartialModify},
+        {"overwriteAndResize", testOverwriteAndResize},
+        {"delete", testDelete},
+        {"rename", testRename},
+        {"safeSave", testSafeSave},
+        {"conflict", testConflict},
+        {"uploadRetry", testUploadRetry},
+        {"remoteChangeAndErrors", testRemoteChangeAndErrors},
+        {"writeDuringUpload", testWriteDuringUpload},
+        {"journalRecovery", testJournalRecovery},
+        {"directoryListing", testDirectoryListing},
+    };
+    for (auto& [name, fn] : tests) {
+        g_current = name;
+        int before = g_failed;
+        fn();
+        std::cout << (g_failed == before ? "ok   " : "FAIL ") << name << "\n";
+    }
+    std::cout << (g_failed ? "FAILED: " : "all passed, failures: ") << g_failed << "\n";
+    return g_failed ? 1 : 0;
+}
