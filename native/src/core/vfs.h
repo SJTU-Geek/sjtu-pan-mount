@@ -132,6 +132,9 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+    // "Listed long ago": older than any directory TTL. Not time_point{}: that is
+    // the clock's epoch (boot time), which is recent on a machine that just started.
+    static Clock::time_point staleTime() { return Clock::now() - std::chrono::hours(24 * 366); }
 
     Status resolve(const std::string& path, NodePtr& out);
     Status ensureListed(const NodePtr& dir, bool force = false);

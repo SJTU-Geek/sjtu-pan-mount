@@ -408,9 +408,8 @@ void Vfs::invalidateAll() {
     std::lock_guard<std::mutex> g(mu_);
     std::vector<NodePtr> all;
     collectSubtree(root_, all);
-    for (auto& n : all) n->listedAt = Clock::time_point{};
     for (auto& n : all)
-        if (n->isDir && n->listed) n->listedAt = Clock::now() - std::chrono::hours(24);
+        if (n->isDir) n->listedAt = staleTime();
     quotaValid_ = false;
 }
 
@@ -478,7 +477,7 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
         s = backend_->mkdir(full, e);
         if (s != Status::Ok) {
             std::lock_guard<std::mutex> g(mu_);
-            parent->listedAt = Clock::time_point{};  // our view was wrong: refetch
+            parent->listedAt = staleTime();  // our view was wrong: refetch
             return s;
         }
         n->onRemote = true;
@@ -1236,7 +1235,7 @@ void Vfs::runUpload(const NodePtr& n) {
             n->failures = 0;
             if (n->parent) {
                 n->parent->mutSeq++;
-                if (!conflictPath.empty()) n->parent->listedAt = Clock::time_point{};
+                if (!conflictPath.empty()) n->parent->listedAt = staleTime();
             }
             if (conflictPath.empty()) {
                 n->onRemote = true;
@@ -1346,7 +1345,7 @@ void Vfs::cleanup(OpenFile* h, bool deleteFile) {
             // UI and make the entry reappear instead of pretending it is gone.
             emit("deleteFailed", path, statusName(s));
             std::lock_guard<std::mutex> g(mu_);
-            if (parent) parent->listedAt = Clock::time_point{};
+            if (parent) parent->listedAt = staleTime();
         }
     }
 }
@@ -1440,8 +1439,8 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
         s = backend_->move(from, toFull, src->isDir, destRemote);
         if (s != Status::Ok) {
             lk.lock();
-            if (sparent) sparent->listedAt = Clock::time_point{};
-            dparent->listedAt = Clock::time_point{};
+            if (sparent) sparent->listedAt = staleTime();
+            dparent->listedAt = staleTime();
             return s;
         }
     }

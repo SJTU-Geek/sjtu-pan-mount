@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -85,7 +86,9 @@ struct Fixture {
         o.uploadDelayMs = uploadDelayMs;
         o.retryBaseMs = retryBaseMs;
         o.retryMaxMs = retryMaxMs;
-        o.dirTtlMs = 3600 * 1000;  // tests refresh explicitly
+        // Tests refresh explicitly. As long as possible, so that "stale" markers
+        // cannot pass for fresh on a machine that booted recently.
+        o.dirTtlMs = std::numeric_limits<int>::max();
         o.openIdleMs = openIdleMs;
         std::shared_ptr<IBackend> backend = be;
         if (g_viaHost) {
