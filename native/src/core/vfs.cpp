@@ -65,7 +65,8 @@ struct Node : std::enable_shared_from_this<Node> {
     uint64_t hydrateLimit = 0;
     uint64_t lastReadEnd = 0;
     uint32_t readAhead = 0;          // current read-ahead window in blocks
-    std::atomic<uint64_t> cachedBytes{0};
+    std::atomic<uint64_t> cachedBytes{0};  // clean local data counted toward cacheLimit
+    std::atomic<uint64_t> lastUse{0};      // Vfs::useTick_ at the last open / read / upload
 };
 
 namespace {
@@ -439,6 +440,7 @@ Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
     std::lock_guard<std::mutex> g(mu_);
     if (n->deleted) return Status::NotFound;
     n->opens++;
+    n->lastUse = ++useTick_;
     fillInfoLocked(n.get(), info);
     h = new OpenFile{n};
     return Status::Ok;
@@ -678,6 +680,7 @@ Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
 }
 
 Status Vfs::read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& transferred) {
+    h->node->lastUse = ++useTick_;
     transferred = 0;
     NodePtr n = h->node;
     if (n->isDir) return Status::IsDirectory;
@@ -906,9 +909,16 @@ void Vfs::maybeEvict() {
     {
         std::lock_guard<std::mutex> g(mu_);
         uint64_t excess = cachedBytes_.load() - opt_.cacheLimit, freed = 0;
+        std::vector<NodePtr> idle;
         for (auto& w : cached_) {
             auto n = w.lock();
-            if (!n || n->opens > 0 || n->dirty || n->uploading) continue;
+            if (n && n->opens == 0 && !n->dirty && !n->uploading && n->cachedBytes.load() > 0)
+                idle.push_back(std::move(n));
+        }
+        // Least recently used first.
+        std::sort(idle.begin(), idle.end(),
+                  [](const NodePtr& a, const NodePtr& b) { return a->lastUse.load() < b->lastUse.load(); });
+        for (auto& n : idle) {
             victims.push_back(n);
             freed += n->cachedBytes.load();
             if (freed >= excess) break;
@@ -1246,6 +1256,14 @@ void Vfs::runUpload(const NodePtr& n) {
                 n->announced = false;
                 pending_.erase(n);
                 done = true;
+                if (conflictPath.empty()) {
+                    // The whole file is local now (an upload needs all of it):
+                    // count it toward the cache limit like downloaded data.
+                    uint64_t prev = n->cachedBytes.exchange(n->size);
+                    cachedBytes_ += n->size;
+                    cachedBytes_ -= prev;
+                    n->lastUse = ++useTick_;
+                }
                 if (!conflictPath.empty()) {
                     // Our data went to the copy; this node now mirrors the remote original.
                     n->onRemote = true;

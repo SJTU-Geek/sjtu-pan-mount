@@ -67,6 +67,7 @@ struct Fixture {
 
     int openIdleMs = 30000;
     int retryBaseMs = 20, retryMaxMs = 200;
+    uint64_t cacheLimit = 4ull << 30;
 
     explicit Fixture(int uploadDelayMs = 30, const std::string& reuseDir = "",
                      std::shared_ptr<MemBackend> backend = nullptr, int openIdle = 30000) {
@@ -86,6 +87,7 @@ struct Fixture {
         o.uploadDelayMs = uploadDelayMs;
         o.retryBaseMs = retryBaseMs;
         o.retryMaxMs = retryMaxMs;
+        o.cacheLimit = cacheLimit;
         // Tests refresh explicitly. As long as possible, so that "stale" markers
         // cannot pass for fresh on a machine that booted recently.
         o.dirTtlMs = std::numeric_limits<int>::max();
@@ -555,6 +557,46 @@ static void testRetryNow() {
     CHECK(f.vfs->pendingUploads() == 0);
 }
 
+// Local cache files of a given size (logical) in the cache directory.
+static int cacheFilesOf(const std::string& dir, uint64_t size) {
+    int n = 0;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator(dir + "/data", ec))
+        if (e.path().extension() == ".bin" && e.file_size(ec) == size) n++;
+    return n;
+}
+
+// Uploaded files count toward the cache limit like downloaded ones, and the
+// least recently used file goes first.
+static void testCacheLimit() {
+    Fixture f;
+    f.vfs.reset();
+    f.host.reset();
+    f.cacheLimit = 7 * MB;
+    f.make(10);
+    // Distinct sizes identify the cache files.
+    const uint64_t A = 4 * MB + 1, B = 4 * MB + 2, C = 2 * MB + 3, D = 2 * MB + 4;
+    CHECK_ST(f.writeNew("/a.bin", pattern(A, 1)), Status::Ok);
+    CHECK(f.idle());
+    CHECK(cacheFilesOf(f.dir, A) == 1);  // under the limit: kept
+    CHECK_ST(f.writeNew("/b.bin", pattern(B, 2)), Status::Ok);
+    CHECK(f.idle());
+    CHECK(cacheFilesOf(f.dir, A) == 0);  // A + B > 7 MB: the older upload goes
+    CHECK(cacheFilesOf(f.dir, B) == 1);
+
+    // Least recently used goes first: reading B makes C the oldest.
+    f.be->put("/c.bin", pattern(C, 3));
+    f.be->put("/d.bin", pattern(D, 4));
+    f.vfs->invalidateAll();
+    CHECK(f.readAll("/c.bin") == pattern(C, 3));  // B + C fits
+    CHECK(cacheFilesOf(f.dir, B) == 1 && cacheFilesOf(f.dir, C) == 1);
+    CHECK(f.readAll("/b.bin") == pattern(B, 2));
+    CHECK(f.readAll("/d.bin") == pattern(D, 4));  // B + C + D > 7 MB
+    CHECK(cacheFilesOf(f.dir, C) == 0);
+    CHECK(cacheFilesOf(f.dir, B) == 1 && cacheFilesOf(f.dir, D) == 1);
+    CHECK(f.readAll("/a.bin") == pattern(A, 1));  // evicted data is fetched again
+}
+
 static void testRemoteChangeAndErrors() {
     Fixture f;
     f.be->put("/live.txt", "one");
@@ -1009,6 +1051,7 @@ int main() {
         {"conflict", testConflict},
         {"uploadRetry", testUploadRetry},
         {"retryNow", testRetryNow},
+        {"cacheLimit", testCacheLimit},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},

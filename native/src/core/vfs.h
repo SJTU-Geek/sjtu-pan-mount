@@ -182,6 +182,7 @@ private:
     std::string sessionTag_;
     std::set<NodePtr> pending_;
     std::list<std::weak_ptr<Node>> cached_;
+    std::atomic<uint64_t> useTick_{0};  // recency for cache eviction
     std::atomic<uint64_t> cachedBytes_{0};
     std::condition_variable workCv_;
     std::condition_variable uploadCv_;
