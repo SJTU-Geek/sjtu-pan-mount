@@ -19,9 +19,13 @@ add_library(pancore STATIC
   src/core/vfs.cpp
   src/core/mem_backend.cpp
   src/rpc/jsonrpc.cpp
-  src/host/host_backend.cpp)
+  src/host/host_backend.cpp
+  src/host/http_channel.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(pancore PUBLIC Threads::Threads)
+if(WIN32)
+  target_link_libraries(pancore PUBLIC winhttp)
+endif()
 
 enable_testing()
 add_executable(vfs_tests tests/vfs_tests.cpp)
@@ -57,6 +61,7 @@ if(WIN32)
 
   add_executable(panfs
     src/main.cpp
+    src/app/app.cpp
     src/winfsp/fs_host.cpp)
   target_include_directories(panfs PRIVATE "${WINFSP_SDK}/inc")
   target_link_libraries(panfs PRIVATE pancore
@@ -64,4 +69,21 @@ if(WIN32)
   # Delay-load so a missing WinFsp installation is reported instead of the
   # process failing to start (FspLoad locates the DLL through the registry).
   target_link_options(panfs PRIVATE "/DELAYLOAD:winfsp-${WINFSP_ARCH}.dll")
+
+  # ---- panfs.node: the same App inside Node / Electron (Node-API) ----
+  # -DPANFS_NODE_API=<dir with node_api.h>  -DPANFS_NODE_LIB=<node.lib>
+  if(PANFS_NODE_API AND PANFS_NODE_LIB)
+    add_library(panfs_node SHARED
+      src/napi/addon.cpp
+      src/napi/win_delay_load_hook.cpp
+      src/app/app.cpp
+      src/winfsp/fs_host.cpp)
+    set_target_properties(panfs_node PROPERTIES PREFIX "" SUFFIX ".node" OUTPUT_NAME panfs)
+    target_include_directories(panfs_node PRIVATE "${WINFSP_SDK}/inc" "${PANFS_NODE_API}")
+    target_compile_definitions(panfs_node PRIVATE NAPI_VERSION=8 BUILDING_NODE_EXTENSION)
+    target_link_libraries(panfs_node PRIVATE pancore
+      "${WINFSP_SDK}/lib/winfsp-${WINFSP_ARCH}.lib" "${PANFS_NODE_LIB}" delayimp)
+    # node.exe imports are resolved against the hosting process (node or electron).
+    target_link_options(panfs_node PRIVATE "/DELAYLOAD:winfsp-${WINFSP_ARCH}.dll" "/DELAYLOAD:node.exe")
+  endif()
 endif()

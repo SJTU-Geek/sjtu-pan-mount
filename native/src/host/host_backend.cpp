@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "../core/local_file.h"
+
 namespace panfs {
 
 using json = rpc::json;
@@ -22,6 +24,18 @@ void HostBackend::attach() {
         }
         r.ok({{"commit", check ? check() : false}});
     });
+}
+
+void HostBackend::useHttpChannel(const std::string& baseUrl, const std::string& token) {
+    http_ = std::make_unique<HttpChannel>(baseUrl, token);
+}
+
+Status HostBackend::httpFailure(const HttpChannel::Result& r) const {
+    if (r.st != Status::Ok) return r.st;  // transport failure
+    json j = json::parse(r.body, nullptr, false);
+    if (j.is_object() && j.contains("reason") && j["reason"].is_string())
+        return statusFromReason(j["reason"].get<std::string>());
+    return Status::Unknown;
 }
 
 Status HostBackend::statusFromReason(const std::string& reason) {
@@ -82,7 +96,23 @@ Status HostBackend::read(const std::string&, const std::string&, uint64_t, size_
 }
 
 Status HostBackend::readToFile(const std::string& path, const std::string& version, uint64_t off,
-                               size_t len, LocalFile&, const std::string& filePath) {
+                               size_t len, LocalFile& file, const std::string& filePath) {
+    if (http_) {
+        std::string target = "/read?path=" + HttpChannel::escape(path) +
+                             "&version=" + HttpChannel::escape(version) +
+                             "&offset=" + std::to_string(off) + "&length=" + std::to_string(len);
+        uint64_t got = 0;
+        auto r = http_->get(
+            target,
+            [&](uint64_t at, const char* data, size_t n) -> Status {
+                if (at + n > len) return Status::Conflict;  // more than asked: not what we listed
+                got = at + n;
+                return file.pwrite(off + at, data, n);
+            },
+            readTimeoutMs);
+        if (r.st != Status::Ok || r.status < 200 || r.status >= 300) return httpFailure(r);
+        return got == len ? Status::Ok : Status::Conflict;
+    }
     rpc::CallResult r = peer_.call("remote/read",
                                    {{"path", path},
                                     {"version", version},
@@ -107,6 +137,30 @@ Status HostBackend::uploadFile(const std::string& path, uint64_t size, const std
     {
         std::lock_guard<std::mutex> g(mu_);
         commits_[id] = mayCommit;
+    }
+    if (http_) {
+        std::string target = "/upload?path=" + HttpChannel::escape(path) + "&size=" + std::to_string(size) +
+                             "&uploadId=" + HttpChannel::escape(id);
+        if (cond.expectAbsent) target += "&ifAbsent=1";
+        if (!cond.expectedVersion.empty()) target += "&ifVersion=" + HttpChannel::escape(cond.expectedVersion);
+        LocalFile src;
+        Status s = src.open(filePath);
+        HttpChannel::Result r;
+        if (s == Status::Ok) {
+            r = http_->put(
+                target, size, [&](uint64_t at, char* buf, size_t n) { return src.pread(at, buf, n); },
+                cancelled, static_cast<int>(std::min<uint64_t>(120000 + size / 256, 6ull * 3600 * 1000)));
+        }
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            commits_.erase(id);
+        }
+        if (s != Status::Ok) return s;
+        if (r.st != Status::Ok || r.status < 200 || r.status >= 300) return httpFailure(r);
+        out = toEntry(json::parse(r.body, nullptr, false));
+        out.isDir = false;
+        out.size = size;
+        return Status::Ok;
     }
     json params = {{"path", path}, {"size", size}, {"file", filePath}, {"uploadId", id}};
     if (cond.expectAbsent) params["ifAbsent"] = true;

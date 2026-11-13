@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.20)
+project(httplat CXX)
+set(CMAKE_CXX_STANDARD 20)
+add_compile_options(/utf-8 /O2 /EHsc)
+add_executable(httplat httplat.cpp)
+target_link_libraries(httplat winhttp ws2_32)

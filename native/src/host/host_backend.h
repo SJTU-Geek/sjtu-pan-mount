@@ -7,10 +7,12 @@
 #pragma once
 #include <atomic>
 #include <map>
+#include <memory>
 #include <mutex>
 
 #include "../core/backend.h"
 #include "../rpc/jsonrpc.h"
+#include "http_channel.h"
 
 namespace panfs {
 
@@ -19,6 +21,10 @@ public:
     explicit HostBackend(rpc::Server& peer);
     // Registers the host -> panfs "upload/commit" method on the peer.
     void attach();
+    // Move file data through the host's local HTTP gateway instead of the
+    // cache files (call before mounting).
+    void useHttpChannel(const std::string& baseUrl, const std::string& token);
+    static bool httpSupported() { return HttpChannel::supported(); }
 
     int metaTimeoutMs = 60000;
     int readTimeoutMs = 120000;
@@ -45,12 +51,14 @@ public:
 
 private:
     Status toStatus(const rpc::CallResult& r) const;
+    Status httpFailure(const HttpChannel::Result& r) const;
     static RemoteEntry toEntry(const rpc::json& j);
 
     rpc::Server& peer_;
     std::mutex mu_;
     std::map<std::string, std::function<bool()>> commits_;  // uploadId -> mayCommit
     std::atomic<uint64_t> nextUpload_{1};
+    std::unique_ptr<HttpChannel> http_;
 };
 
 }  // namespace panfs
