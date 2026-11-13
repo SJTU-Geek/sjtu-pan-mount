@@ -109,17 +109,28 @@ stdin 是宿主到 panfs，stdout 是 panfs 到宿主，stderr 只有非结构�
 
 panfs 以共享读写方式打开缓存文件，并保证交接期间不改动被读的块；文件被改写前会先作废进行中的上传。
 
-为什么这样做：在本机对 256 MiB 数据实测（Node 宿主 ↔ C++，2026-11）
+为什么这样做：三种做法都实现了，在挂载盘上跑同一组负载比较（分支 `exp/transports`；J-AIDE 的
+`scripts/pan-transport-bench`）。云端换成内存假云盘，瓶颈只剩数据通道加上 panfs 和 WinFsp；1 GiB 文件，3 轮中位数：
 
-| 传输方式 | 宿主 → panfs | panfs → 宿主 | 备注 |
-|---|---|---|---|
-| stdin/stdout JSONL + base64 | 47 MiB/s | 81 MiB/s | panfs 侧解码占 4.7 s CPU；大消息还会阻塞同一通道上的控制消息 |
-| 本机 HTTP（loopback） | 182 MiB/s | 204 MiB/s | 多一套端口、鉴权和生命周期管理 |
-| 缓存文件交接 | ~3000 MiB/s | ~3800 MiB/s | 只是一次本地文件读写；数据本来就要落到缓存文件 |
+| 数据通道 | 冷缓存顺序读 | 冷随机读 4 KiB（p50 / p90） | 上传 | 16 KiB 小文件 | 顺序读 1 GiB 的 CPU（两进程合计） |
+|---|---|---|---|---|---|
+| 缓存文件交接（现在） | 382 MB/s | 2.6 / 3.7 ms | 1106 MB/s | 2.35 ms/个 | 1.7 s |
+| 本地 HTTP 网关（宿主提供，WinHTTP 客户端） | 146 MB/s | 16.2 / 31.9 ms | 199 MB/s | 2.53 ms/个 | 3.1 s |
+| NAPI（panfs 作为 Node 原生模块，原生 pwrite / pread） | 353 MB/s | 2.6 / 3.5 ms | 869 MB/s | 2.51 ms/个 | 1.8 s |
 
-云盘本身单连接约 50~90 MB/s，JSONL 会成为瓶颈，loopback HTTP 勉强够用但没有必要。NAPI（把 panfs 做成 Node 原生模块）
-不需要：数据交接已经不经过 IPC，而独立进程能让 WinFsp 回调里的崩溃或死锁不带走 J-AIDE 主进程，也不用随 Electron
-版本重编原生模块。
+在真实云盘上（64 MB 文件）同样：缓存文件交接 55 MB/s、随机读 29 ms；HTTP 网关 33 MB/s、76 ms；NAPI 54 MB/s、38 ms。
+
+- HTTP 的瓶颈不只是客户端实现：绕开 panfs 直接测网关，1 MiB 的 GET 用 WinHTTP 要 16.7 ms，换成调大接收缓冲区的
+  原生 socket 也要 5.7 ms，而缓存文件交接下一次完整的随机读（客户端 → WinFsp → panfs → 宿主写缓存 → 返回）
+  只要 2.6 ms。本机 TCP 单连接在 130~250 MB/s，取决于缓冲区；文件交接只是一次内存拷贝。HTTP 还要额外的端口和鉴权。
+- NAPI 与文件交接持平：数据本来就不走进程间通道，控制消息的开销相对 WinFsp 和磁盘可以忽略；原生读写是同步的、
+  占 JS 主线程，上传反而比 Node fs 的线程池并行读慢。它的代价是 panfs 或 WinFsp 回调出问题会直接带走 J-AIDE 主进程，
+  并且 J-AIDE 的构建要加入原生模块。（N-API 本身 ABI 稳定，不需要随 Electron 版本重编。）
+- 早期只测传输本身的数据（256 MiB）：stdin/stdout JSONL + base64 47 / 81 MiB/s，panfs 侧解码占 4.7 s CPU；
+  本机 HTTP 182 / 204 MiB/s；缓存文件交接约 3000 / 3800 MiB/s。
+
+所以控制消息继续走 stdin/stdout 的 JSON-RPC，文件数据走缓存文件。真实使用中瓶颈在网络（云盘单连接约 50~90 MB/s），
+继续提速要在云端访问上下功夫，见「性能」。
 
 ### 一次典型的会话
 
