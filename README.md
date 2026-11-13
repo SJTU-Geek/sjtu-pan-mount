@@ -15,7 +15,8 @@ native/
   src/core/     可移植的语义层：目录缓存、按块读缓存、本地写缓存、上传队列（Linux 上也能编译和测试）
   src/smh/      云盘后端（腾讯 SMH 接口，WinHTTP）
   src/winfsp/   WinFsp 原生接口（FSP_FILE_SYSTEM_INTERFACE）适配
-  src/main.cpp  panfs.exe：参数解析 + 与宿主的 JSON 行协议
+  src/rpc/      JSON-RPC 2.0 分发（可移植，有单元测试）
+  src/main.cpp  panfs.exe：参数解析 + 协议方法实现
   tests/        语义层测试（内存后端，带故障注入）
 scripts/        构建脚本
 ```
@@ -68,30 +69,78 @@ g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined src/core/*.cpp tests
 
 ## 运行
 
+`panfs.exe` 由宿主进程启动，通过 stdin/stdout 上的 JSON-RPC 2.0 控制（见下节）。命令行只放进程级配置：
+
 ```
-panfs.exe --mem --mount P:        # 内存演示盘，不需要账号，用来验证 WinFsp 这一层
-panfs.exe --mount P:              # 真实云盘，凭据通过 stdin 传入
-```
-
-其余参数见 `panfs.exe --help`（缓存目录与上限、目录缓存时间、只读挂载等）。
-
-### 与宿主的协议（每行一个 JSON）
-
-stdin 命令：
-
-```json
-{"cmd":"credentials","accessToken":"…","libraryId":"…","spaceId":"…","userToken":"…"}
-{"cmd":"status"}
-{"cmd":"refresh"}
-{"cmd":"unmount","flushTimeoutMs":15000}
+panfs.exe --mem                   # 内存演示后端，不需要账号，用来验证 WinFsp 这一层
+panfs.exe --cache-dir D:\cache    # 真实云盘；凭据通过 setCredentials 请求传入
 ```
 
-stdout 事件：`mounted`、`unmounted`、`status`、`authRequired`、`uploadQueued`、`uploadStart`、`uploadDone`、
-`uploadFailed`、`conflict`、`deleteFailed`、`recovered`、`recoverFailed`、`error`、`log`。
+其余参数见 `panfs.exe --help`（缓存上限、目录缓存时间、并行上传数等）。挂载点、卷标、只读在 `mount` 请求里指定。
 
-- 凭据只走 stdin，不出现在命令行和日志里。登录由宿主完成；`authRequired` 表示凭据被拒，宿主应重新下发。
-- stdin 关闭即卸载并退出，盘符不会在宿主退出后残留。
-- 卸载时没传完的文件留在缓存目录的日志里，下次启动自动续传。
+## 与宿主的协议
+
+[JSON-RPC 2.0](https://www.jsonrpc.org/specification)，每行一条消息（与 LSP、MCP 的 stdio 传输相同的思路，但不带 `Content-Length` 头）。
+stdin 是宿主到 panfs，stdout 是 panfs 到宿主，stderr 只有非结构化的诊断信息。不支持批量请求。当前协议版本为 `1`。
+
+一次典型的会话：
+
+```jsonc
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"j-aide"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"serverInfo":{"name":"panfs","version":"0.3.0"},"capabilities":{"winfsp":true,"backend":"pan.sjtu.edu.cn"}}}
+→ {"jsonrpc":"2.0","id":2,"method":"setCredentials","params":{"accessToken":"…","libraryId":"…","spaceId":"…","userToken":"…"}}
+← {"jsonrpc":"2.0","id":2,"result":{}}
+→ {"jsonrpc":"2.0","id":3,"method":"mount","params":{"mountPoint":"Z:"}}
+← {"jsonrpc":"2.0","id":3,"result":{"mountPoint":"Z:"}}
+← {"jsonrpc":"2.0","method":"upload/done","params":{"path":"/报告.docx","durationMs":312,"pendingUploads":0}}
+→ {"jsonrpc":"2.0","id":9,"method":"shutdown","params":{"flushTimeoutMs":15000}}
+← {"jsonrpc":"2.0","id":9,"result":{"pendingUploads":0}}
+```
+
+### 请求（宿主 → panfs）
+
+| 方法 | 参数 | 结果 | 说明 |
+|---|---|---|---|
+| `initialize` | `protocolVersion`（必填）、`clientInfo` | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend` | 必须是第一条请求；之前的其他请求返回 `-32002` |
+| `setCredentials` | `accessToken`、`libraryId`、`spaceId`（必填）、`userToken` | `{}` | 云盘空间凭据（约 30 分钟有效），过期前或收到 `auth/required` 时重新下发 |
+| `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly` | `mountPoint` | 同一时间只能挂载一个 |
+| `status` | — | `mounted`、`mountPoint`、`pendingUploads` | |
+| `refresh` | — | `{}` | 丢弃目录缓存，下次访问重新列目录 |
+| `unmount` | `flushTimeoutMs` | `pendingUploads` | 先停止读写，再最多等这么久让待上传文件传完；没传完的留在日志里 |
+| `shutdown` | `flushTimeoutMs` | `pendingUploads` | 卸载（如已挂载）后回复，然后进程退出 |
+
+`mount`、`unmount`、`shutdown` 依次在单独的线程里执行，等待上传期间仍可以处理 `setCredentials` 和 `status`。
+
+通知 `exit`（不带 `id`）和关闭 stdin 效果相同：立即卸载、不等上传，然后退出，盘符不会在宿主退出后残留。
+
+### 通知（panfs → 宿主）
+
+| 方法 | 参数 |
+|---|---|
+| `auth/required` | — 凭据缺失或被服务端拒绝，宿主应调用 `setCredentials` |
+| `upload/queued`、`upload/started`、`upload/done`、`upload/failed` | `path`、`pendingUploads`；`started` 带 `size`，`done` 带 `durationMs`，`failed` 带 `reason`（会自动重试） |
+| `file/conflict` | `path`、`savedAs`：云端已被修改，本地版本另存为冲突副本 |
+| `file/deleteFailed` | `path`、`reason`：删除无法同步到云端，条目会重新出现 |
+| `journal/recovered`、`journal/recoverFailed` | `path`（`reason`）：上次未传完的文件继续上传 / 无法恢复 |
+| `log` | `level`、`message`、`path` |
+
+所有通知的 `pendingUploads` 都是当时的准确值，宿主不需要自己计数。
+
+### 错误
+
+标准错误码：`-32700` 解析错误、`-32600` 无效请求、`-32601` 方法不存在、`-32602` 参数错误、`-32603` 内部错误；
+`-32002` 未初始化（与 LSP 相同）。操作本身失败时返回 `-32000`，原因在 `error.data.reason`：
+
+| `reason` | 含义 |
+|---|---|
+| `unsupportedProtocol` | 协议版本不匹配，`data.supported` 列出支持的版本 |
+| `winfspMissing` | 未安装 WinFsp |
+| `mountFailed` | 挂载点不可用（被占用等），`data.ntstatus` |
+| `cacheDir` | 缓存目录无法创建 |
+| `alreadyMounted` / `notMounted` | 状态不符 |
+| `shuttingDown` | 已在关闭 |
+
+凭据只经 stdin 传递，不出现在命令行和日志里。
 
 ## 性能
 
@@ -111,6 +160,7 @@ stdout 事件：`mounted`、`unmounted`、`status`、`authRequired`、`uploadQue
 | 层次 | 方式 | 结果 |
 |---|---|---|
 | 语义层 | `native/tests/vfs_tests.cpp`，内存后端 + 故障注入；Linux 下跑 ASan/UBSan/TSan，Windows 下 MSVC | 全部通过 |
+| 协议 | `native/tests/rpc_tests.cpp`（分发层）；J-AIDE 的 `pnpm test:pan-mount`（客户端单元测试 + 对真实 panfs.exe 的端到端测试） | 全部通过 |
 | WinFsp 挂载 | `scripts/smoke-test.ps1 -Drive J:`，对 `panfs.exe --mem` 挂载的盘做 37 项读写、覆盖、截断、改名、安全保存、删除、共享模式、大目录检查；PowerShell 5.1 和 7 各跑一遍 | 37/37 |
 | WinFsp 挂载 | WinFsp 官方 [winfsp-tests](https://github.com/winfsp/winfsp/releases) 2.1，`--external --resilient`，每个用例单独进程 | 56/78，其余 22 项见下 |
 | 真实云盘 | 冒烟测试（`-ManyFiles 50`），只读检查（配额、列目录、部分读取与直接下载比对 SHA-256） | 37/37 |

@@ -1226,7 +1226,7 @@ void Vfs::runUpload(const NodePtr& n) {
         else if (done)  // otherwise a newer version is queued
             emit("uploadDone", path,
                  std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    Clock::now() - began).count()) + "ms");
+                                    Clock::now() - began).count()));  // milliseconds
     } else if (s != Status::Cancelled) {
         emit("uploadFailed", path, statusName(s));
     }

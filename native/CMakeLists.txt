@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(panfs LANGUAGES CXX)
+project(panfs VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,8 @@ add_library(pancore STATIC
   src/core/types.cpp
   src/core/local_file.cpp
   src/core/vfs.cpp
-  src/core/mem_backend.cpp)
+  src/core/mem_backend.cpp
+  src/rpc/jsonrpc.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(pancore PUBLIC Threads::Threads)
 
@@ -25,6 +26,9 @@ enable_testing()
 add_executable(vfs_tests tests/vfs_tests.cpp)
 target_link_libraries(vfs_tests PRIVATE pancore)
 add_test(NAME vfs_tests COMMAND vfs_tests)
+add_executable(rpc_tests tests/rpc_tests.cpp)
+target_link_libraries(rpc_tests PRIVATE pancore)
+add_test(NAME rpc_tests COMMAND rpc_tests)
 
 # ---- Windows file system host ----
 if(WIN32)
