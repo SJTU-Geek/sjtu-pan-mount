@@ -1,20 +1,20 @@
 // panfs.exe — mounts the SJTU cloud drive as a local disk through WinFsp.
 //
-// Spawned by a host application (J-AIDE) and controlled with JSON-RPC 2.0,
-// one message per line on stdin / stdout (stderr carries free-form logs).
-// See README "与宿主的协议" for the method and notification reference.
+// panfs owns the file system model (caching, write-back, semantics); the host
+// application (J-AIDE) owns the cloud: login, HTTP, retries. They talk JSON-RPC
+// 2.0 in both directions, one message per line on stdin / stdout (stderr
+// carries free-form logs). File contents never cross that channel: for
+// remote/read the host writes the range straight into panfs's cache file, for
+// remote/upload it reads the cache file. See README "与宿主的协议".
 //
-//   -> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}
-//   <- {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"serverInfo":{...},...}}
-//   -> {"jsonrpc":"2.0","id":2,"method":"setCredentials","params":{"accessToken":"..",...}}
-//   -> {"jsonrpc":"2.0","id":3,"method":"mount","params":{"mountPoint":"P:"}}
-//   <- {"jsonrpc":"2.0","method":"upload/done","params":{"path":"/a.txt","durationMs":120,...}}
-//   -> {"jsonrpc":"2.0","id":9,"method":"shutdown","params":{"flushTimeoutMs":15000}}
+//   host -> panfs: initialize, mount, status, refresh, unmount, shutdown
+//   panfs -> host: remote/list, remote/read, remote/upload, remote/mkdir,
+//                  remote/remove, remote/move, remote/quota
+//   host -> panfs: upload/commit (asked right before an upload is confirmed)
 //
 // Closing stdin (or the "exit" notification) unmounts without waiting for
 // uploads and exits, so the drive never outlives the host. Unfinished uploads
-// stay in the journal and resume on the next start. Secrets are only accepted
-// over stdin, never on the command line.
+// stay in the journal and resume on the next start.
 #include <winfsp/winfsp.h>
 
 #include <fcntl.h>
@@ -35,8 +35,8 @@
 #include "../third_party/nlohmann/json.hpp"
 #include "core/mem_backend.h"
 #include "core/vfs.h"
+#include "host/host_backend.h"
 #include "rpc/jsonrpc.h"
-#include "smh/smh_backend.h"
 #include "version.h"
 #include "winfsp/fs_host.h"
 
@@ -88,10 +88,8 @@ void usage() {
         "  --upload-delay-ms <n>  wait after the last close before uploading (default 2000)\n"
         "  --upload-workers <n>   files uploaded concurrently (default 6)\n"
         "  --recall-attr          flag files as recall-on-data-access (no Explorer thumbnails)\n"
-        "  --no-read-verify       do not check the ETag of range reads\n"
-        "  --base-url <url>       API endpoint (default https://pan.sjtu.edu.cn)\n"
         "  --debug-log <file>     write a WinFsp request trace\n"
-        "  --mem                  use an in-memory demo backend (no account needed)\n"
+        "  --mem                  use an in-memory demo backend instead of the host\n"
         "  --version              print the version and exit\n",
         stderr);
 }
@@ -129,7 +127,8 @@ void forwardEvent(rpc::Server& srv, const Event& e) {
 }
 
 // Runs mount / unmount / shutdown one after another on its own thread, so a
-// long upload flush never blocks setCredentials or status requests.
+// long upload flush never blocks status requests or the replies that
+// in-flight uploads are waiting for.
 class SerialQueue {
 public:
     SerialQueue() : thread_([this] { run(); }) {}
@@ -164,9 +163,7 @@ private:
 struct Config {
     VfsOptions vfs;
     FsHostOptions host;
-    std::string baseUrl = "https://pan.sjtu.edu.cn";
     bool mem = false;
-    bool verifyReads = true;
 };
 
 class App {
@@ -178,13 +175,9 @@ public:
             fillDemo(*be);
             backend_ = be;
         } else {
-            smh_ = std::make_shared<SmhBackend>(cfg_.baseUrl);
-            smh_->verifyReads = cfg_.verifyReads;
-            smh_->onAuthRequired = [this] { server_.notify("auth/required"); };
-            smh_->log = [this](const std::string& m) {
-                server_.notify("log", {{"level", "warn"}, {"message", m}});
-            };
-            backend_ = smh_;
+            auto hb = std::make_shared<HostBackend>(server_);
+            hb->attach();  // host -> panfs "upload/commit"
+            backend_ = hb;
         }
         registerMethods();
     }
@@ -193,6 +186,7 @@ public:
 
     // stdin closed / "exit" / Ctrl+C: unmount without waiting for uploads.
     void emergencyStop() {
+        server_.disconnect();  // calls waiting for the host fail now instead of timing out
         // A running flush holds lifeMu_ for at most its timeout; do not wait forever.
         std::unique_lock<std::timed_mutex> lk(lifeMu_, std::defer_lock);
         if (lk.try_lock_for(std::chrono::seconds(5))) unmountLocked(0);
@@ -214,11 +208,12 @@ private:
         server_.on("initialize", [this](const json& p, const rpc::Responder& r) { initialize(p, r); },
                    true);
         server_.on("exit", [](const json&, const rpc::Responder&) { SetEvent(g_exitEvent); }, true);
-        server_.on("setCredentials",
-                   [this](const json& p, const rpc::Responder& r) { setCredentials(p, r); });
         server_.on("status", [this](const json&, const rpc::Responder& r) { status(r); });
         server_.on("refresh", [this](const json&, const rpc::Responder& r) {
-            if (auto m = current()) m->vfs->invalidateAll();
+            if (auto m = current()) {
+                m->vfs->invalidateAll();
+                m->vfs->retryFailedUploads();  // e.g. the user just logged in again
+            }
             r.ok();
         });
         server_.on("mount", [this](const json& p, const rpc::Responder& r) {
@@ -264,19 +259,7 @@ private:
         server_.setInitialized();
         r.ok({{"protocolVersion", rpc::kProtocolVersion},
               {"serverInfo", {{"name", "panfs"}, {"version", PANFS_VERSION}}},
-              {"capabilities",
-               {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "pan.sjtu.edu.cn"}}}});
-    }
-
-    void setCredentials(const json& p, const rpc::Responder& r) {
-        SmhCredentials c;
-        if (!rpc::getString(p, "accessToken", c.accessToken, true, r)) return;
-        if (!rpc::getString(p, "libraryId", c.libraryId, true, r)) return;
-        if (!rpc::getString(p, "spaceId", c.spaceId, true, r)) return;
-        if (!rpc::getString(p, "userToken", c.userToken, false, r)) return;
-        if (!c.valid()) return r.fail(rpc::kInvalidParams, "credentials must not be empty");
-        if (smh_) smh_->setCredentials(c);  // the demo backend needs none
-        r.ok();
+              {"capabilities", {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "host"}}}});
     }
 
     void status(const rpc::Responder& r) {
@@ -354,7 +337,6 @@ private:
     rpc::Server server_;
     bool winfsp_ = false;
     std::shared_ptr<IBackend> backend_;
-    std::shared_ptr<SmhBackend> smh_;
 
     std::timed_mutex lifeMu_;  // serialises mount / unmount / shutdown
     std::mutex stateMu_;       // guards mounted_
@@ -380,11 +362,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--upload-delay-ms") cfg.vfs.uploadDelayMs = _wtoi(next().c_str());
         else if (a == L"--upload-workers") cfg.vfs.uploadWorkers = _wtoi(next().c_str());
         else if (a == L"--recall-attr") cfg.host.recallAttribute = true;
-        else if (a == L"--no-read-verify") cfg.verifyReads = false;
-        else if (a == L"--base-url") {
-            std::wstring w = next();
-            cfg.baseUrl = wideToUtf8(w.data(), w.size());
-        } else if (a == L"--debug-log") cfg.host.debugLogPath = next();
+        else if (a == L"--debug-log") cfg.host.debugLogPath = next();
         else if (a == L"--mem") cfg.mem = true;
         else if (a == L"--version") {
             fputs("panfs " PANFS_VERSION "\n", stdout);

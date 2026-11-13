@@ -1,0 +1,252 @@
+// Test double for the host process (J-AIDE) behind HostBackend.
+//
+// Two rpc::Server peers are connected by in-memory pipes that deliver on their
+// own threads, like two processes over stdio. The host side answers remote/*
+// from a MemBackend "cloud" and does the real file handoff: it writes fetched
+// ranges into panfs's cache file, reads the cache file for uploads, asks
+// upload/commit before committing, and honours $/cancelRequest.
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "../src/core/local_file.h"
+#include "../src/core/mem_backend.h"
+#include "../src/host/host_backend.h"
+#include "../src/rpc/jsonrpc.h"
+
+namespace panfs::test {
+
+using rpc::json;
+
+class LinePipe {
+public:
+    explicit LinePipe(std::function<void(const std::string&)> deliver)
+        : deliver_(std::move(deliver)), thread_([this] { run(); }) {}
+    ~LinePipe() { stop(); }
+    void push(const json& m) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            q_.push_back(m.dump());
+        }
+        cv_.notify_all();
+    }
+    void stop() {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (stop_) return;
+            stop_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                if (stop_) return;
+                line = std::move(q_.front());
+                q_.pop_front();
+            }
+            deliver_(line);
+        }
+    }
+    std::function<void(const std::string&)> deliver_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+class FakeHost {
+public:
+    explicit FakeHost(std::shared_ptr<MemBackend> store)
+        : store_(std::move(store)),
+          toHost_([this](const std::string& l) { host_.handleLine(l); }),
+          toFs_([this](const std::string& l) { fs_.handleLine(l); }),
+          fs_([this](const json& m) { toHost_.push(m); }),
+          host_([this](const json& m) { toFs_.push(m); }) {
+        fs_.setInitialized();
+        host_.setInitialized();
+        backend_ = std::make_shared<HostBackend>(fs_);
+        backend_->attach();
+        registerHost();
+    }
+
+    ~FakeHost() {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            closing_ = true;
+        }
+        fs_.disconnect();
+        host_.disconnect();
+        std::vector<std::thread> ws;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            ws.swap(workers_);
+        }
+        for (auto& w : ws) w.join();
+        toHost_.stop();
+        toFs_.stop();
+    }
+
+    std::shared_ptr<IBackend> backend() { return backend_; }
+
+    std::atomic<int> commitRefusals{0}, cancels{0}, fileReads{0}, fileUploads{0};
+    // Runs after the host read an upload's data and before it asks to commit.
+    std::function<void()> beforeCommit;
+    // Simulates the host going away.
+    void disconnect() { fs_.disconnect(); }
+
+private:
+    static int64_t toMs(FileTime t) {
+        return t > 116444736000000000ULL ? static_cast<int64_t>((t - 116444736000000000ULL) / 10000)
+                                         : 0;
+    }
+    static json entryJson(const RemoteEntry& e) {
+        return {{"name", e.name},       {"isDir", e.isDir},       {"size", e.size},
+                {"ctimeMs", toMs(e.ctime)}, {"mtimeMs", toMs(e.mtime)}, {"version", e.version}};
+    }
+    static void reply(const rpc::Responder& r, Status s, json result = json::object()) {
+        if (s == Status::Ok) r.ok(std::move(result));
+        else r.failReason(statusName(s), std::string("host: ") + statusName(s));
+    }
+
+    // Host handlers run on their own threads, as an async host would.
+    void async(std::function<void()> fn) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (closing_) return;
+        workers_.emplace_back(std::move(fn));
+    }
+
+    std::shared_ptr<std::atomic<bool>> cancelFlag(const json& id) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto& f = cancel_[id.dump()];
+        if (!f) f = std::make_shared<std::atomic<bool>>(false);
+        return f;
+    }
+
+    void registerHost() {
+        host_.on("$/cancelRequest", [this](const json& p, const rpc::Responder&) {
+            cancels++;
+            cancelFlag(p.value("id", json(nullptr)))->store(true);
+        });
+        host_.on("remote/list", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                std::vector<RemoteEntry> ents;
+                Status s = store_->list(p.value("path", ""), ents);
+                json arr = json::array();
+                for (auto& e : ents) arr.push_back(entryJson(e));
+                reply(r, s, {{"entries", arr}});
+            });
+        });
+        host_.on("remote/read", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                uint64_t off = p.value("offset", uint64_t{0});
+                size_t len = p.value("length", size_t{0});
+                std::vector<char> buf(len);
+                Status s = store_->read(p.value("path", ""), p.value("version", ""), off, len,
+                                        buf.data());
+                if (s == Status::Ok) {
+                    LocalFile f;  // the host writes panfs's cache file directly
+                    s = f.open(p.value("file", ""));
+                    if (s == Status::Ok) s = f.pwrite(off, buf.data(), len);
+                    fileReads++;
+                }
+                reply(r, s, {{"bytes", s == Status::Ok ? len : 0}});
+            });
+        });
+        host_.on("remote/upload", [this](const json& p, const rpc::Responder& r) {
+            auto flag = cancelFlag(r.id());
+            async([this, p, r, flag] { upload(p, r, *flag); });
+        });
+        host_.on("remote/mkdir", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                RemoteEntry e;
+                Status s = store_->mkdir(p.value("path", ""), e);
+                reply(r, s, entryJson(e));
+            });
+        });
+        host_.on("remote/remove", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] { reply(r, store_->remove(p.value("path", ""), p.value("isDir", false))); });
+        });
+        host_.on("remote/move", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                reply(r, store_->move(p.value("from", ""), p.value("to", ""), p.value("isDir", false),
+                                      p.value("overwrite", false)));
+            });
+        });
+        host_.on("remote/quota", [this](const json&, const rpc::Responder& r) {
+            async([this, r] {
+                uint64_t t = 0, u = 0;
+                Status s = store_->quota(t, u);
+                reply(r, s, {{"total", t}, {"used", u}});
+            });
+        });
+    }
+
+    void upload(const json& p, const rpc::Responder& r, std::atomic<bool>& cancelled) {
+        struct Active {  // lets tests observe concurrent uploads
+            MemBackend& b;
+            explicit Active(MemBackend& s) : b(s) {
+                int now = ++b.activeUploads, seen = b.maxActiveUploads.load();
+                while (now > seen && !b.maxActiveUploads.compare_exchange_weak(seen, now)) {
+                }
+            }
+            ~Active() { --b.activeUploads; }
+        } active(*store_);
+
+        uint64_t size = p.value("size", uint64_t{0});
+        std::string data(size, '\0');
+        LocalFile f;
+        Status s = f.open(p.value("file", ""));
+        const size_t chunk = 256 * 1024;
+        for (uint64_t off = 0; s == Status::Ok && off < size; off += chunk) {
+            if (int d = store_->uploadChunkDelayMs.load(); d > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(d));
+            if (cancelled) return r.fail(rpc::kRequestCancelled, "cancelled");
+            size_t n = static_cast<size_t>(std::min<uint64_t>(chunk, size - off));
+            s = f.pread(off, data.data() + off, n);
+        }
+        if (s != Status::Ok) return reply(r, s);
+        if (cancelled) return r.fail(rpc::kRequestCancelled, "cancelled");
+        fileUploads++;
+        if (beforeCommit) beforeCommit();
+
+        rpc::CallResult c = host_.call("upload/commit", {{"uploadId", p.value("uploadId", "")}}, 5000);
+        if (!c.ok || c.result.value("commit", false) != true) {
+            commitRefusals++;
+            return reply(r, Status::Cancelled);
+        }
+        UploadCondition cond;
+        cond.expectAbsent = p.value("ifAbsent", false);
+        cond.expectedVersion = p.value("ifVersion", "");
+        RemoteEntry e;
+        s = store_->commitData(p.value("path", ""), data, cond, e);
+        reply(r, s, entryJson(e));
+    }
+
+    std::shared_ptr<MemBackend> store_;
+    LinePipe toHost_, toFs_;
+    rpc::Server fs_, host_;
+    std::shared_ptr<HostBackend> backend_;
+    std::mutex mu_;
+    bool closing_ = false;
+    std::vector<std::thread> workers_;
+    std::map<std::string, std::shared_ptr<std::atomic<bool>>> cancel_;
+};
+
+}  // namespace panfs::test

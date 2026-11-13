@@ -362,7 +362,17 @@ Status Vfs::ensureListed(const NodePtr& dir, bool force) {
         }
         std::vector<RemoteEntry> ents;
         Status s = backend_->list(path, ents);
-        if (s != Status::Ok) return s;
+        if (s != Status::Ok) {
+            // Offline, timed out, or waiting for the user to log in again: keep
+            // working from the listing we have (new files queue for upload, an
+            // existing name still opens) and ask again in a few seconds. Never
+            // for a forced listing: those guard deletes and must see the server.
+            std::lock_guard<std::mutex> g(mu_);
+            if (force || !dir->listed || !isTransient(s)) return s;
+            auto ttl = std::chrono::milliseconds(opt_.dirTtlMs);
+            dir->listedAt = Clock::now() - ttl + (std::min)(ttl, std::chrono::milliseconds(3000));
+            return Status::Ok;
+        }
         std::lock_guard<std::mutex> g(mu_);
         bool raced = dir->mutSeq != seq;
         if (raced && !dir->listed && attempt < 2) continue;  // nothing to fall back on: retry
@@ -402,6 +412,14 @@ void Vfs::invalidateAll() {
     for (auto& n : all)
         if (n->isDir && n->listed) n->listedAt = Clock::now() - std::chrono::hours(24);
     quotaValid_ = false;
+}
+
+void Vfs::retryFailedUploads() {
+    std::lock_guard<std::mutex> g(mu_);
+    std::vector<NodePtr> due;
+    for (auto& n : pending_)
+        if (n->failures > 0 && !n->uploading) due.push_back(n);
+    for (auto& n : due) scheduleLocked(n, 0);
 }
 
 // ----------------------------------------------------------- namespace ----
@@ -636,13 +654,13 @@ void Vfs::applyStale(const NodePtr& n) {
 }
 
 Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
-    std::string path, version;
+    std::string path, version, file;
     {
         std::lock_guard<std::mutex> g(mu_);
         path = pathOfLocked(n.get());
         version = n->version;
+        file = dataPath(n->cacheId);
     }
-    std::vector<char> buf;
     for (uint64_t b = b0; b <= b1; b++) {
         if (!needsFetch(n.get(), b)) continue;
         uint64_t e = b;
@@ -650,10 +668,7 @@ Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
         uint64_t off = b * kBlock;
         uint64_t end = std::min((e + 1) * kBlock, n->hydrateLimit);
         size_t len = static_cast<size_t>(end - off);
-        buf.resize(len);
-        Status s = backend_->read(path, version, off, len, buf.data());
-        if (s != Status::Ok) return s;
-        s = n->file.pwrite(off, buf.data(), len);
+        Status s = backend_->readToFile(path, version, off, len, n->file, file);
         if (s != Status::Ok) return s;
         markValid(n.get(), b, e);
         n->cachedBytes += len;
@@ -737,6 +752,7 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
         s = fetchBlocks(n, b, b);
         if (s != Status::Ok) return s;
     }
+    bumpGen(n);
     s = n->file.pwrite(off, buf, len);
     if (s != Status::Ok) return s;
     markValid(n.get(), b0, b1);
@@ -746,7 +762,6 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
     if (off + len > n->size) n->size = off + len;
     n->mtime = nowFileTime();
     n->dirty = true;
-    n->gen++;
     modifiedLocked(n);
     fillInfoLocked(n.get(), info);
     return Status::Ok;
@@ -766,6 +781,7 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
             return Status::Ok;
         }
     }
+    bumpGen(n);
     s = n->file.truncate(newSize);
     if (s != Status::Ok) return s;
     if (newSize < n->hydrateLimit) n->hydrateLimit = newSize;
@@ -776,7 +792,6 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     n->size = newSize;
     n->mtime = nowFileTime();
     n->dirty = true;
-    n->gen++;
     modifiedLocked(n);
     fillInfoLocked(n.get(), info);
     return Status::Ok;
@@ -790,6 +805,7 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     std::lock_guard<std::mutex> io(n->io);
     Status s = ensureFileOpen(n);
     if (s != Status::Ok) return s;
+    bumpGen(n);
     s = n->file.truncate(0);
     if (s != Status::Ok) return s;
     n->valid.clear();
@@ -799,7 +815,6 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     std::lock_guard<std::mutex> g(mu_);
     if (n->size != 0 || !n->dirty) {
         n->dirty = true;
-        n->gen++;
         modifiedLocked(n);
     }
     n->size = 0;
@@ -1051,6 +1066,14 @@ void Vfs::recoverJournal() {
 
 // -------------------------------------------------------------- upload ----
 
+// Called with n->io held, right before the cache file's bytes change. The
+// generation moves first so that an upload which read the file concurrently
+// (host file handoff) is refused at its commit check.
+void Vfs::bumpGen(const NodePtr& n) {
+    std::lock_guard<std::mutex> g(mu_);
+    n->gen++;
+}
+
 void Vfs::modifiedLocked(const NodePtr& n) {
     n->lastMod = Clock::now();
     // Queue right away: the worker holds back files that are still open until
@@ -1169,15 +1192,39 @@ void Vfs::runUpload(const NodePtr& n) {
         return n->file.pread(off, buf, len);
     };
 
+    // Host file handoff: the host reads the cache file itself. The file must
+    // hold every byte first (unmodified remote ranges are fetched), and the
+    // upload may only become visible if no write happened since it started.
+    std::string file;
+    Status s = Status::Ok;
+    auto unchanged = [&] {
+        std::lock_guard<std::mutex> g(mu_);
+        return n->gen == startGen && !n->deleted && !n->cancelUpload;
+    };
+    auto cancelled = [&] { return !unchanged(); };
+    if (backend_->uploadsFromFile()) {
+        std::lock_guard<std::mutex> io(n->io);
+        if (!unchanged()) s = Status::Cancelled;
+        if (s == Status::Ok) s = ensureFileOpen(n);
+        if (s == Status::Ok && size > 0) s = fetchBlocks(n, 0, (size - 1) / kBlock);
+        std::lock_guard<std::mutex> g(mu_);
+        file = dataPath(n->cacheId);
+    }
+    auto doUpload = [&](const std::string& target, const UploadCondition& c, RemoteEntry& o) {
+        if (backend_->uploadsFromFile())
+            return backend_->uploadFile(target, size, file, c, unchanged, cancelled, o);
+        return backend_->upload(target, size, reader, c, o);
+    };
+
     RemoteEntry out;
-    Status s = backend_->upload(path, size, reader, cond, out);
+    if (s == Status::Ok) s = doUpload(path, cond, out);
     std::string conflictPath;
     if (s == Status::Conflict) {
         // Someone changed the remote file since we based our edit on it. Never
         // overwrite silently: keep both, ours under a "conflict copy" name.
         conflictPath = conflictName(path);
         UploadCondition none;
-        s = backend_->upload(conflictPath, size, reader, none, out);
+        s = doUpload(conflictPath, none, out);
     }
 
     bool done = false;

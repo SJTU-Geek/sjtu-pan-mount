@@ -14,11 +14,15 @@
 
 #include "../src/core/mem_backend.h"
 #include "../src/core/vfs.h"
+#include "fake_host.h"
 
 using namespace panfs;
 
 static int g_failed = 0;
 static std::string g_current;
+// When set, the Vfs talks to the MemBackend through HostBackend + FakeHost:
+// JSON-RPC over threaded pipes and the cache-file handoff, as with J-AIDE.
+static bool g_viaHost = false;
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -54,12 +58,14 @@ static std::string pattern(size_t n, unsigned seed = 1) {
 
 struct Fixture {
     std::shared_ptr<MemBackend> be = std::make_shared<MemBackend>();
+    std::unique_ptr<panfs::test::FakeHost> host;  // only when g_viaHost
     std::unique_ptr<Vfs> vfs;
     std::string dir;
     std::mutex evMu;
     std::vector<Event> events;
 
     int openIdleMs = 30000;
+    int retryBaseMs = 20, retryMaxMs = 200;
 
     explicit Fixture(int uploadDelayMs = 30, const std::string& reuseDir = "",
                      std::shared_ptr<MemBackend> backend = nullptr, int openIdle = 30000) {
@@ -77,11 +83,16 @@ struct Fixture {
         VfsOptions o;
         o.cacheDir = dir;
         o.uploadDelayMs = uploadDelayMs;
-        o.retryBaseMs = 20;
-        o.retryMaxMs = 200;
+        o.retryBaseMs = retryBaseMs;
+        o.retryMaxMs = retryMaxMs;
         o.dirTtlMs = 3600 * 1000;  // tests refresh explicitly
         o.openIdleMs = openIdleMs;
-        vfs = std::make_unique<Vfs>(be, o, [this](const Event& e) {
+        std::shared_ptr<IBackend> backend = be;
+        if (g_viaHost) {
+            host = std::make_unique<panfs::test::FakeHost>(be);
+            backend = host->backend();
+        }
+        vfs = std::make_unique<Vfs>(backend, o, [this](const Event& e) {
             std::lock_guard<std::mutex> g(evMu);
             events.push_back(e);
         });
@@ -89,6 +100,7 @@ struct Fixture {
     }
     ~Fixture() {
         vfs.reset();
+        host.reset();
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
@@ -519,6 +531,27 @@ static void testUploadRetry() {
     CHECK(f.remote("/q.txt") == "quota");
 }
 
+// After an auth failure the host logs in again and calls refresh: the upload
+// goes now instead of after its back-off.
+static void testRetryNow() {
+    Fixture f;
+    f.vfs.reset();
+    f.host.reset();
+    f.retryBaseMs = f.retryMaxMs = 60000;
+    f.make(30);
+    f.be->failNext("upload", Status::AuthRequired, 1);
+    CHECK_ST(f.writeNew("/later.txt", "after login"), Status::Ok);
+    for (int i = 0; i < 300 && !f.sawEvent("uploadFailed"); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(f.sawEvent("uploadFailed"));
+    CHECK(!f.vfs->waitIdle(300));  // backing off for a minute
+    f.vfs->retryFailedUploads();
+    CHECK(f.vfs->waitIdle(5000));
+    CHECK(f.remote("/later.txt") == "after login");
+    f.vfs->retryFailedUploads();  // nothing left to retry
+    CHECK(f.vfs->pendingUploads() == 0);
+}
+
 static void testRemoteChangeAndErrors() {
     Fixture f;
     f.be->put("/live.txt", "one");
@@ -546,10 +579,32 @@ static void testRemoteChangeAndErrors() {
     f.vfs->invalidateAll();
     CHECK_ST(f.vfs->getInfo("/live.txt", fi), Status::NotFound);
 
+    // A failed re-listing keeps the cached one (offline / logged out) ...
+    f.be->putDir("/later");
+    f.be->put("/later/x.txt", "x");
     f.vfs->invalidateAll();
-    f.be->failNext("list", Status::Network);
-    CHECK_ST(f.vfs->getInfo("/mix.bin", fi), Status::Network);
+    f.be->failNext("list", Status::AuthRequired);
     CHECK_ST(f.vfs->getInfo("/mix.bin", fi), Status::Ok);
+    CHECK_ST(f.vfs->getInfo("/later", fi), Status::NotFound);  // not known yet
+    CHECK(f.be->listCalls.load() > 0);
+    int calls = f.be->listCalls.load();
+    CHECK_ST(f.vfs->getInfo("/mix.bin", fi), Status::Ok);
+    CHECK(f.be->listCalls.load() == calls);  // and does not ask again right away
+    // ... new files can still be created and are uploaded once it is back ...
+    CHECK_ST(f.writeNew("/offline.txt", "made offline"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/offline.txt") == "made offline");
+    // ... but a folder never listed cannot be made up, and a forced listing
+    // (it guards deletes) does not fall back.
+    f.vfs->invalidateAll();
+    CHECK_ST(f.vfs->getInfo("/later", fi), Status::Ok);
+    f.be->failNext("list", Status::Network);
+    CHECK_ST(f.vfs->getInfo("/later/x.txt", fi), Status::Network);
+    CHECK_ST(f.vfs->getInfo("/later/x.txt", fi), Status::Ok);
+    f.be->failNext("list", Status::Network);
+    CHECK_ST(f.vfs->open("/later", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->canDelete(h), Status::Network);
+    f.vfs->close(h);
 
     f.be->failNext("read", Status::Timeout);
     f.vfs->invalidateAll();
@@ -841,6 +896,72 @@ static void testReadAheadAndParallelUploads() {
     CHECK(g.be->maxActiveUploads.load() >= 2);
 }
 
+// ---- host-backed (J-AIDE) specifics; only meaningful with g_viaHost ----
+
+static void testHostFileHandoff() {
+    if (!g_viaHost) return;
+    Fixture f;
+    std::string data = pattern(3 * MB + 5, 31);
+    f.be->put("/h.bin", data);
+    CHECK(f.readAll("/h.bin") == data);
+    CHECK(f.host->fileReads.load() >= 1);  // the host wrote the cache file
+    CHECK_ST(f.writeNew("/up.bin", pattern(MB, 32)), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/up.bin") == pattern(MB, 32));
+    CHECK(f.host->fileUploads.load() >= 1);  // the host read the cache file
+}
+
+// The host read everything, then the file changed before it asked to commit:
+// the commit is refused and the newer content is uploaded instead. A mix of
+// both versions must never become visible.
+static void testHostCommitCheck() {
+    if (!g_viaHost) return;
+    Fixture f(20);
+    std::string v1 = pattern(2 * MB, 41), v2 = pattern(2 * MB, 42);
+    CHECK_ST(f.writeNew("/c.bin", v1), Status::Ok);
+    std::atomic<bool> once{false};
+    std::thread writer;
+    f.host->beforeCommit = [&] {
+        if (once.exchange(true)) return;
+        writer = std::thread([&] {  // modify the file while the host holds the old data
+            OpenFile* h = nullptr;
+            FileInfo fi;
+            size_t n = 0;
+            if (f.vfs->open("/c.bin", h, fi) != Status::Ok) return;
+            f.vfs->write(h, 0, v2.size(), v2.data(), false, false, n, fi);
+            f.vfs->close(h);
+        });
+        writer.join();
+    };
+    CHECK(f.idle());
+    CHECK(f.host->commitRefusals.load() >= 1);
+    CHECK(f.remote("/c.bin") == v2);
+}
+
+static void testHostCancelAndDisconnect() {
+    if (!g_viaHost) return;
+    Fixture f(10);
+    f.be->uploadChunkDelayMs = 40;  // the host "uploads" slowly
+    CHECK_ST(f.writeNew("/slow.bin", pattern(2 * MB, 51)), Status::Ok);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_ST(f.del("/slow.bin"), Status::Ok);  // deletes cancel the running upload
+    CHECK(f.idle());
+    CHECK(f.host->cancels.load() >= 1);
+    CHECK(!f.be->exists("/slow.bin"));
+
+    f.be->uploadChunkDelayMs = 0;
+    f.be->putDir("/d");
+    f.be->put("/d/x.txt", "x");
+    f.vfs->invalidateAll();
+    FileInfo fi;
+    CHECK_ST(f.vfs->getInfo("/d", fi), Status::Ok);
+    f.host->disconnect();
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK_ST(f.vfs->getInfo("/d/x.txt", fi), Status::Network);  // fails fast, no hang
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    CHECK_ST(f.vfs->getInfo("/d", fi), Status::Ok);  // the cached root listing still serves
+}
+
 static void testDirectoryListing() {
     Fixture f;
     f.be->put("/b.txt", "b");
@@ -884,6 +1005,7 @@ int main() {
         {"safeSave", testSafeSave},
         {"conflict", testConflict},
         {"uploadRetry", testUploadRetry},
+        {"retryNow", testRetryNow},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},
@@ -895,14 +1017,22 @@ int main() {
         {"journalRaces", testJournalRaces},
         {"readAheadAndParallelUploads", testReadAheadAndParallelUploads},
         {"directoryListing", testDirectoryListing},
+        {"hostFileHandoff", testHostFileHandoff},
+        {"hostCommitCheck", testHostCommitCheck},
+        {"hostCancelAndDisconnect", testHostCancelAndDisconnect},
     };
-    const char* only = std::getenv("PANFS_TEST");  // run a single test by name
-    for (auto& [name, fn] : tests) {
-        if (only && *only && std::string(only) != name) continue;
-        g_current = name;
-        int before = g_failed;
-        fn();
-        std::cout << (g_failed == before ? "ok   " : "FAIL ") << name << "\n";
+    const char* only = std::getenv("PANFS_TEST");      // run a single test by name
+    const char* mode = std::getenv("PANFS_TEST_VIA");  // "mem" | "host" (default: both)
+    for (bool viaHost : {false, true}) {
+        if (mode && *mode && std::string(mode) != (viaHost ? "host" : "mem")) continue;
+        g_viaHost = viaHost;
+        for (auto& [name, fn] : tests) {
+            if (only && *only && std::string(only) != name) continue;
+            g_current = std::string(viaHost ? "host/" : "mem/") + name;
+            int before = g_failed;
+            fn();
+            std::cout << (g_failed == before ? "ok   " : "FAIL ") << g_current << "\n";
+        }
     }
     std::cout << (g_failed ? "FAILED: " : "all passed, failures: ") << g_failed << "\n";
     return g_failed ? 1 : 0;

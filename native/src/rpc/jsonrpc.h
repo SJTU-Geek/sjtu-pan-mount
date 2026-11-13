@@ -1,6 +1,10 @@
-// Minimal JSON-RPC 2.0 server over newline-delimited JSON (one message per
-// line), the framing used by LSP-style stdio tools. Portable; no I/O of its own.
+// Minimal JSON-RPC 2.0 peer over newline-delimited JSON (one message per line),
+// the framing used by LSP-style stdio tools. Both sides send requests: the host
+// controls panfs (initialize, mount, ...) and panfs asks the host for remote
+// operations (remote/list, remote/read, ...). Portable; no I/O of its own.
 #pragma once
+#include <condition_variable>
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -13,7 +17,7 @@ namespace panfs::rpc {
 
 using json = nlohmann::json;
 
-constexpr int kProtocolVersion = 1;
+constexpr int kProtocolVersion = 2;
 
 enum ErrorCode : int {
     // JSON-RPC 2.0
@@ -25,6 +29,20 @@ enum ErrorCode : int {
     // Server-defined (-32000..-32099)
     kRequestFailed = -32000,         // the operation failed; error.data.reason says why
     kServerNotInitialized = -32002,  // same code as LSP
+    // Outgoing calls that got no reply (local codes, never sent on the wire)
+    kCallTimeout = -32090,
+    kDisconnected = -32091,
+    kRequestCancelled = -32800,  // LSP: the peer cancelled after $/cancelRequest
+};
+
+// Reply to an outgoing request.
+struct CallResult {
+    bool ok = false;
+    json result;           // when ok
+    int code = 0;          // when !ok
+    std::string message;
+    json data;             // error.data (may hold "reason")
+    std::string reason() const;
 };
 
 // Answers one request. Copies share state: only the first ok()/fail() counts,
@@ -39,6 +57,8 @@ public:
     void failReason(const std::string& reason, const std::string& message,
                     json extra = json::object()) const;
     bool isNotification() const;
+    // The request id (null for notifications); "$/cancelRequest" refers to it.
+    json id() const;
 
 private:
     friend class Server;
@@ -62,10 +82,25 @@ public:
     // Parses and dispatches one line. Batches are rejected (as in LSP).
     void handleLine(const std::string& line);
 
-    // Server -> client notification.
+    // Notification to the peer.
     void notify(const std::string& method, json params = json::object());
 
+    // Request to the peer; blocks until the reply arrives, timeoutMs passes or
+    // the peer is gone. While waiting, `cancelled` is polled; once it returns
+    // true, "$/cancelRequest" is sent and the call keeps waiting (up to the
+    // timeout) for the peer to acknowledge with an error or a late result.
+    CallResult call(const std::string& method, json params, int timeoutMs,
+                    const std::function<bool()>& cancelled = {});
+
+    // The peer is gone: fail all waiting calls and any later ones.
+    void disconnect();
+
 private:
+    struct Pending {
+        bool done = false;
+        json reply;
+    };
+    bool routeReply(const json& msg);
     struct Entry {
         Handler handler;
         bool beforeInit;
@@ -76,6 +111,12 @@ private:
     mutable std::mutex mu_;
     std::map<std::string, Entry> handlers_;
     bool initialized_ = false;
+
+    std::mutex callMu_;
+    std::condition_variable callCv_;
+    std::map<int64_t, std::shared_ptr<Pending>> pending_;
+    int64_t nextId_ = 1;
+    bool disconnected_ = false;
 };
 
 // Parameter helpers: return false (and answer with kInvalidParams) when the

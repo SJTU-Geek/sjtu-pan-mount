@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "local_file.h"
 #include "types.h"
 
 namespace panfs {
@@ -39,12 +40,39 @@ public:
     virtual Status read(const std::string& path, const std::string& version,
                         uint64_t off, size_t len, char* buf) = 0;
 
+    // Copies remote bytes [off, off+len) into the local cache file at the same
+    // offset. The default goes through memory; the host-backed implementation
+    // has the host write `filePath` directly, so no file data crosses the
+    // control channel.
+    virtual Status readToFile(const std::string& path, const std::string& version, uint64_t off,
+                              size_t len, LocalFile& file, const std::string& filePath) {
+        (void)filePath;
+        std::vector<char> buf(len);
+        Status s = read(path, version, off, len, buf.data());
+        return s == Status::Ok ? file.pwrite(off, buf.data(), len) : s;
+    }
+
     // Pull-style source for uploads; must fill exactly `len` bytes.
     using Reader = std::function<Status(uint64_t off, char* buf, size_t len)>;
 
     // Creates or replaces a whole object.
     virtual Status upload(const std::string& path, uint64_t size, const Reader& reader,
                           const UploadCondition& cond, RemoteEntry& out) = 0;
+
+    // Backends that upload straight from the local cache file (uploadFile)
+    // instead of pulling bytes through a Reader.
+    virtual bool uploadsFromFile() const { return false; }
+    // Uploads the first `size` bytes of `filePath`. mayCommit() is asked after
+    // all data was read and right before the object becomes visible remotely;
+    // when it says no the upload must be abandoned with Status::Cancelled (the
+    // file changed meanwhile). cancelled() may be polled to stop early.
+    virtual Status uploadFile(const std::string& path, uint64_t size, const std::string& filePath,
+                              const UploadCondition& cond, const std::function<bool()>& mayCommit,
+                              const std::function<bool()>& cancelled, RemoteEntry& out) {
+        (void)path, (void)size, (void)filePath, (void)cond, (void)mayCommit, (void)cancelled,
+            (void)out;
+        return Status::Unknown;
+    }
 
     // Fails with Status::Exists when the name is taken.
     virtual Status mkdir(const std::string& path, RemoteEntry& out) = 0;

@@ -8,7 +8,8 @@ on:
 
 jobs:
   core-linux:
-    # The semantics layer is portable; run its tests with sanitizers.
+    # The semantics layer is portable; run its tests with sanitizers, directly on
+    # the in-memory backend and through HostBackend + a fake host.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,11 +17,17 @@ jobs:
         working-directory: native
         run: |
           g++ -std=c++20 -pthread -O1 -g -Wall -Wextra -fsanitize=address,undefined \
-            src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests
+            src/core/*.cpp src/rpc/jsonrpc.cpp src/host/host_backend.cpp tests/vfs_tests.cpp -o vfs_tests
           ./vfs_tests
           g++ -std=c++20 -pthread -O1 -g -Wall -Wextra -fsanitize=address,undefined \
             src/rpc/jsonrpc.cpp tests/rpc_tests.cpp -o rpc_tests
           ./rpc_tests
+      - name: Thread sanitizer
+        working-directory: native
+        run: |
+          g++ -std=c++20 -pthread -O1 -g -fsanitize=thread \
+            src/core/*.cpp src/rpc/jsonrpc.cpp src/host/host_backend.cpp tests/vfs_tests.cpp -o vfs_tests_tsan
+          setarch "$(uname -m)" -R ./vfs_tests_tsan
 
   windows:
     runs-on: windows-latest

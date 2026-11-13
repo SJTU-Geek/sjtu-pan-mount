@@ -24,6 +24,11 @@ public:
                 bool overwrite) override;
     Status quota(uint64_t& totalBytes, uint64_t& usedBytes) override;
 
+    // Final step of an upload whose bytes were read elsewhere (the fake host of
+    // the file-handoff tests): checks the condition and stores `data`.
+    Status commitData(const std::string& path, const std::string& data,
+                      const UploadCondition& cond, RemoteEntry& out);
+
     // ---- test helpers (act as "another client" changing the remote) ----
     void put(const std::string& path, const std::string& data);
     void putDir(const std::string& path);

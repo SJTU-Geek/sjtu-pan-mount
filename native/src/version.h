@@ -1,2 +1,2 @@
 #pragma once
-#define PANFS_VERSION "0.3.0"
+#define PANFS_VERSION "0.4.0"

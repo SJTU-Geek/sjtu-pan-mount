@@ -126,6 +126,9 @@ public:
     bool waitIdle(int timeoutMs);
     // Forces all directory listings to be refetched on next access.
     void invalidateAll();
+    // Retries uploads that are backing off after a failure now, e.g. after the
+    // user logged in again. Keeps the failure count, so a repeat failure still backs off.
+    void retryFailedUploads();
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -141,6 +144,8 @@ private:
     bool scheduleLocked(const NodePtr& n, int delayMs);
     // Bookkeeping after a content change; mu_ held.
     void modifiedLocked(const NodePtr& n);
+    // Before the cache file's bytes change; n->io held, mu_ not held.
+    void bumpGen(const NodePtr& n);
 
     // Data plane helpers; caller holds n->io.
     Status ensureFileOpen(const NodePtr& n);

@@ -35,8 +35,11 @@ static Status lastErrorStatus() {
 
 Status LocalFile::open(const std::string& path) {
     close();
+    // FILE_SHARE_WRITE: the host process writes downloaded ranges into the
+    // cache file and reads it for uploads (file handoff, see HostBackend).
     HANDLE h = CreateFileW(toFsPath(path).c_str(), GENERIC_READ | GENERIC_WRITE,
-                           FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) return lastErrorStatus();
     // Sparse so that partially cached large files do not occupy real disk space.

@@ -1,6 +1,7 @@
 #include "jsonrpc.h"
 
 #include <atomic>
+#include <chrono>
 #include <exception>
 
 namespace panfs::rpc {
@@ -33,6 +34,8 @@ void Responder::failReason(const std::string& reason, const std::string& message
 
 bool Responder::isNotification() const { return !st_ || st_->notification; }
 
+json Responder::id() const { return st_ ? st_->id : json(nullptr); }
+
 Server::Server(Send send) : send_(std::move(send)) {}
 
 void Server::on(const std::string& method, Handler handler, bool beforeInit) {
@@ -58,11 +61,97 @@ void Server::notify(const std::string& method, json params) {
     send_({{"jsonrpc", "2.0"}, {"method", method}, {"params", std::move(params)}});
 }
 
+std::string CallResult::reason() const {
+    if (data.is_object()) {
+        auto it = data.find("reason");
+        if (it != data.end() && it->is_string()) return *it;
+    }
+    return "";
+}
+
+// A reply to one of our own requests: has an id, no method, and a result or an error.
+bool Server::routeReply(const json& msg) {
+    if (msg.contains("method") || !msg.contains("id")) return false;
+    if (!msg.contains("result") && !msg.contains("error")) return false;
+    const json& id = msg["id"];
+    if (!id.is_number_integer()) return true;  // not ours (we only send integer ids)
+    std::lock_guard<std::mutex> g(callMu_);
+    auto it = pending_.find(id.get<int64_t>());
+    if (it == pending_.end()) return true;  // late reply to a timed-out call
+    it->second->done = true;
+    it->second->reply = msg;
+    pending_.erase(it);
+    callCv_.notify_all();
+    return true;
+}
+
+CallResult Server::call(const std::string& method, json params, int timeoutMs,
+                        const std::function<bool()>& cancelled) {
+    CallResult res;
+    auto p = std::make_shared<Pending>();
+    int64_t id;
+    {
+        std::lock_guard<std::mutex> g(callMu_);
+        if (disconnected_) {
+            res.code = kDisconnected;
+            res.message = "host disconnected";
+            return res;
+        }
+        id = nextId_++;
+        pending_[id] = p;
+    }
+    send_({{"jsonrpc", "2.0"}, {"id", id}, {"method", method}, {"params", std::move(params)}});
+
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    bool cancelSent = false;
+    std::unique_lock<std::mutex> lk(callMu_);
+    while (!p->done && !disconnected_) {
+        if (std::chrono::steady_clock::now() >= deadline) break;
+        if (cancelled && !cancelSent) {
+            lk.unlock();
+            bool c = cancelled();
+            if (c) send_({{"jsonrpc", "2.0"}, {"method", "$/cancelRequest"}, {"params", {{"id", id}}}});
+            lk.lock();
+            cancelSent = c;
+            if (p->done) break;
+        }
+        callCv_.wait_for(lk, std::chrono::milliseconds(cancelled && !cancelSent ? 50 : 1000));
+    }
+    if (!p->done) {
+        pending_.erase(id);
+        res.code = disconnected_ ? kDisconnected : kCallTimeout;
+        res.message = disconnected_ ? "host disconnected" : "no reply from host: " + method;
+        return res;
+    }
+    lk.unlock();
+    const json& reply = p->reply;
+    if (reply.contains("error")) {
+        const json& e = reply["error"];
+        res.code = e.is_object() && e.contains("code") && e["code"].is_number_integer()
+                       ? e["code"].get<int>()
+                       : kInternalError;
+        res.message = e.is_object() ? e.value("message", "") : "";
+        if (e.is_object() && e.contains("data")) res.data = e["data"];
+        return res;
+    }
+    res.ok = true;
+    res.result = reply["result"];
+    return res;
+}
+
+void Server::disconnect() {
+    std::lock_guard<std::mutex> g(callMu_);
+    disconnected_ = true;
+    pending_.clear();
+    callCv_.notify_all();
+}
+
 void Server::handleLine(const std::string& line) {
     json msg = json::parse(line, nullptr, false);
     if (msg.is_discarded()) return error(nullptr, kParseError, "parse error");
     if (msg.is_array()) return error(nullptr, kInvalidRequest, "batch requests are not supported");
     if (!msg.is_object()) return error(nullptr, kInvalidRequest, "request must be an object");
+    if (routeReply(msg)) return;
 
     bool notification = !msg.contains("id");
     json id = notification ? json(nullptr) : msg["id"];

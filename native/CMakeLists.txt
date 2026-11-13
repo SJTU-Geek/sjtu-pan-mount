@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(panfs VERSION 0.3.0 LANGUAGES CXX)
+project(panfs VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,7 +18,8 @@ add_library(pancore STATIC
   src/core/local_file.cpp
   src/core/vfs.cpp
   src/core/mem_backend.cpp
-  src/rpc/jsonrpc.cpp)
+  src/rpc/jsonrpc.cpp
+  src/host/host_backend.cpp)
 find_package(Threads REQUIRED)
 target_link_libraries(pancore PUBLIC Threads::Threads)
 
@@ -56,12 +57,10 @@ if(WIN32)
 
   add_executable(panfs
     src/main.cpp
-    src/smh/http.cpp
-    src/smh/smh_backend.cpp
     src/winfsp/fs_host.cpp)
   target_include_directories(panfs PRIVATE "${WINFSP_SDK}/inc")
   target_link_libraries(panfs PRIVATE pancore
-    "${WINFSP_SDK}/lib/winfsp-${WINFSP_ARCH}.lib" winhttp delayimp)
+    "${WINFSP_SDK}/lib/winfsp-${WINFSP_ARCH}.lib" delayimp)
   # Delay-load so a missing WinFsp installation is reported instead of the
   # process failing to start (FspLoad locates the DLL through the registry).
   target_link_options(panfs PRIVATE "/DELAYLOAD:winfsp-${WINFSP_ARCH}.dll")

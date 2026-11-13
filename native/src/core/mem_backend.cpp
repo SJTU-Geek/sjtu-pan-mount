@@ -122,6 +122,33 @@ Status MemBackend::upload(const std::string& path, uint64_t size, const Reader& 
     return Status::Ok;
 }
 
+Status MemBackend::commitData(const std::string& path, const std::string& data,
+                              const UploadCondition& cond, RemoteEntry& out) {
+    std::lock_guard<std::mutex> g(mu_);
+    uploadCalls++;
+    if (Status s = fault("upload"); s != Status::Ok) return s;
+    auto parent = objs_.find(parentPath(path));
+    if (parent == objs_.end() || !parent->second.isDir) return Status::PathNotFound;
+    auto it = objs_.find(path);
+    if (it != objs_.end()) {
+        if (it->second.isDir) return Status::Exists;
+        if (cond.expectAbsent) return Status::Conflict;
+        if (!cond.expectedVersion.empty() &&
+            cond.expectedVersion != "v" + std::to_string(it->second.ver))
+            return Status::Conflict;
+    } else if (!cond.expectedVersion.empty()) {
+        return Status::Conflict;
+    }
+    Obj& o = objs_[path];
+    if (o.ctime == 0) o.ctime = nowFileTime();
+    o.isDir = false;
+    o.data = data;
+    o.ver = nextVer_++;
+    o.mtime = nowFileTime();
+    out = entryOf(path, o);
+    return Status::Ok;
+}
+
 Status MemBackend::mkdir(const std::string& path, RemoteEntry& out) {
     std::lock_guard<std::mutex> g(mu_);
     if (Status s = fault("mkdir"); s != Status::Ok) return s;

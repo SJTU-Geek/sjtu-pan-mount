@@ -3,21 +3,25 @@
 把交大云盘（pan.sjtu.edu.cn）挂载成 Windows 本地盘符，在资源管理器和任意软件里直接读写。
 
 基于 [WinFsp](https://winfsp.dev)：本仓库只有用户态程序 `panfs.exe`，不含内核驱动（驱动由 WinFsp 提供）。
-它作为 [J-AIDE](https://github.com/SJTU-Geek/J-AIDE) 的子模块（`packages/sjtu-pan-mount`）使用，也可以单独运行。
+它作为 [J-AIDE](https://github.com/SJTU-Geek/J-AIDE) 的子模块（`packages/sjtu-pan-mount`）使用。
 
-> 状态：语义层有单元测试；WinFsp 挂载通过冒烟测试和 winfsp-tests；已在真实交大云盘上验证读写、上传、
-> 冲突和凭据刷新（见「测试」）。J-AIDE 内的完整流程尚未验证，见文末「尚未验证」。
+panfs 只负责**文件系统模型**：目录缓存、按块读缓存、本地写缓存、上传队列、冲突处理和 Windows 文件语义。
+它不发任何 HTTP 请求；登录、凭据和所有对 pan.sjtu.edu.cn 的访问都由宿主（J-AIDE）完成。
+panfs 通过 `remote/*` 请求让宿主去做云端操作，文件内容经 panfs 的缓存文件交接（见「与宿主的协议」）。
+
+> 状态：语义层有单元测试；WinFsp 挂载通过冒烟测试和 winfsp-tests；已在真实交大云盘上、以 J-AIDE 的云端代码
+> 作为宿主验证读写、上传、冲突和重新登录（见「测试」）。J-AIDE 界面内的完整流程尚未验证，见文末「尚未验证」。
 
 ## 结构
 
 ```
 native/
   src/core/     可移植的语义层：目录缓存、按块读缓存、本地写缓存、上传队列（Linux 上也能编译和测试）
-  src/smh/      云盘后端（腾讯 SMH 接口，WinHTTP）
+  src/host/     HostBackend：把云端操作变成发给宿主的 remote/* 请求
   src/winfsp/   WinFsp 原生接口（FSP_FILE_SYSTEM_INTERFACE）适配
-  src/rpc/      JSON-RPC 2.0 分发（可移植，有单元测试）
+  src/rpc/      双向 JSON-RPC 2.0（可移植，有单元测试）
   src/main.cpp  panfs.exe：参数解析 + 协议方法实现
-  tests/        语义层测试（内存后端，带故障注入）
+  tests/        语义层测试（内存后端带故障注入；也经 fake_host.h 走完整的宿主协议和文件交接各跑一遍）
 scripts/        构建脚本
 ```
 
@@ -41,6 +45,7 @@ scripts/        构建脚本
 | 重命名 / 移动 | 支持覆盖已有文件（包括仍被内存映射的文件）；不允许覆盖文件夹；仅大小写不同的改名可用 |
 | 安全保存 | 「写临时文件 → 改名覆盖原文件」的序列只上传最终文件，临时文件名不会出现在云端 |
 | 冲突 | 上传前比对云端版本（ETag）；被别人改过则不覆盖，把本地版本另存为「xxx (冲突副本 时间).ext」 |
+| 断网 / 需要重新登录 | 已列过的目录继续用缓存的列表（照常打开已缓存的文件、新建文件排队上传），几秒后再向云端确认；删除前的确认不走缓存 |
 | 一直开着的文件 | 编辑器长时间持有句柄时，30 秒没有新写入就上传；上传过程中又被写入则作废这次上传、稍后重传 |
 | Office 锁文件 | `~$*`（Microsoft Office）和 `.~lock.*#`（LibreOffice）只存在本地，不上传，避免别的设备误以为文档正在被编辑 |
 | 卸载 | 先停止接收新的读写，再给待上传文件一段时间；没传完的留在日志里下次续传 |
@@ -64,16 +69,23 @@ scripts/        构建脚本
 
 ```sh
 cd native
-g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests && ./vfs_tests
+g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined \
+  src/core/*.cpp src/rpc/jsonrpc.cpp src/host/host_backend.cpp tests/vfs_tests.cpp -o vfs_tests && ./vfs_tests
+g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined \
+  src/rpc/jsonrpc.cpp tests/rpc_tests.cpp -o rpc_tests && ./rpc_tests
 ```
+
+`vfs_tests` 把每个用例跑两遍：直接用内存后端（`mem/…`），以及经 `HostBackend` + 假宿主（`host/…`，走真实的
+JSON-RPC 消息、缓存文件交接、`upload/commit` 和 `$/cancelRequest`）。`PANFS_TEST_VIA=mem|host` 只跑一种，
+`PANFS_TEST=<名字>` 只跑一个用例。
 
 ## 运行
 
 `panfs.exe` 由宿主进程启动，通过 stdin/stdout 上的 JSON-RPC 2.0 控制（见下节）。命令行只放进程级配置：
 
 ```
-panfs.exe --mem                   # 内存演示后端，不需要账号，用来验证 WinFsp 这一层
-panfs.exe --cache-dir D:\cache    # 真实云盘；凭据通过 setCredentials 请求传入
+panfs.exe --cache-dir D:\cache    # 云端操作交给宿主（remote/* 请求）
+panfs.exe --mem                   # 内存演示后端，不需要宿主应答，用来验证 WinFsp 这一层
 ```
 
 其余参数见 `panfs.exe --help`（缓存上限、目录缓存时间、并行上传数等）。挂载点、卷标、只读在 `mount` 请求里指定。
@@ -81,52 +93,111 @@ panfs.exe --cache-dir D:\cache    # 真实云盘；凭据通过 setCredentials �
 ## 与宿主的协议
 
 [JSON-RPC 2.0](https://www.jsonrpc.org/specification)，每行一条消息（与 LSP、MCP 的 stdio 传输相同的思路，但不带 `Content-Length` 头）。
-stdin 是宿主到 panfs，stdout 是 panfs 到宿主，stderr 只有非结构化的诊断信息。不支持批量请求。当前协议版本为 `1`。
+stdin 是宿主到 panfs，stdout 是 panfs 到宿主，stderr 只有非结构化的诊断信息。不支持批量请求。当前协议版本为 `2`。
 
-一次典型的会话：
+连接是**双向**的：宿主请求 panfs 挂载、卸载；panfs 请求宿主执行云端操作（`remote/*`）。两边都可以有多个
+请求同时进行，回复按 `id` 对应、不保证顺序。
+
+### 文件内容不走消息通道
+
+`remote/read` 和 `remote/upload` 只传路径、偏移和长度；数据经 panfs 的缓存文件交接：
+
+- `remote/read`：宿主把云端 `[offset, offset+length)` 直接写进 `file`（panfs 的缓存文件）的同一偏移，回复写入的字节数。
+- `remote/upload`：宿主从 `file` 读取 `size` 字节上传。数据全部读完、正式确认上传之前，宿主必须先请求
+  `upload/commit`，panfs 回答 `commit: false` 表示上传期间文件被改过，宿主放弃这次上传（panfs 稍后重传）。
+  所以云端不会出现新旧混合的版本。
+
+panfs 以共享读写方式打开缓存文件，并保证交接期间不改动被读的块；文件被改写前会先作废进行中的上传。
+
+为什么这样做：在本机对 256 MiB 数据实测（Node 宿主 ↔ C++，2026-11）
+
+| 传输方式 | 宿主 → panfs | panfs → 宿主 | 备注 |
+|---|---|---|---|
+| stdin/stdout JSONL + base64 | 47 MiB/s | 81 MiB/s | panfs 侧解码占 4.7 s CPU；大消息还会阻塞同一通道上的控制消息 |
+| 本机 HTTP（loopback） | 182 MiB/s | 204 MiB/s | 多一套端口、鉴权和生命周期管理 |
+| 缓存文件交接 | ~3000 MiB/s | ~3800 MiB/s | 只是一次本地文件读写；数据本来就要落到缓存文件 |
+
+云盘本身单连接约 50~90 MB/s，JSONL 会成为瓶颈，loopback HTTP 勉强够用但没有必要。NAPI（把 panfs 做成 Node 原生模块）
+不需要：数据交接已经不经过 IPC，而独立进程能让 WinFsp 回调里的崩溃或死锁不带走 J-AIDE 主进程，也不用随 Electron
+版本重编原生模块。
+
+### 一次典型的会话
 
 ```jsonc
-→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"j-aide"}}}
-← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"serverInfo":{"name":"panfs","version":"0.3.0"},"capabilities":{"winfsp":true,"backend":"pan.sjtu.edu.cn"}}}
-→ {"jsonrpc":"2.0","id":2,"method":"setCredentials","params":{"accessToken":"…","libraryId":"…","spaceId":"…","userToken":"…"}}
-← {"jsonrpc":"2.0","id":2,"result":{}}
-→ {"jsonrpc":"2.0","id":3,"method":"mount","params":{"mountPoint":"Z:"}}
-← {"jsonrpc":"2.0","id":3,"result":{"mountPoint":"Z:"}}
+→ {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"clientInfo":{"name":"j-aide"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,"serverInfo":{"name":"panfs","version":"0.4.0"},"capabilities":{"winfsp":true,"backend":"host"}}}
+→ {"jsonrpc":"2.0","id":2,"method":"mount","params":{"mountPoint":"Z:"}}
+← {"jsonrpc":"2.0","id":1,"method":"remote/quota","params":{}}
+→ {"jsonrpc":"2.0","id":1,"result":{"total":1099511627776,"used":139673149440}}
+← {"jsonrpc":"2.0","id":2,"result":{"mountPoint":"Z:"}}
+← {"jsonrpc":"2.0","id":2,"method":"remote/list","params":{"path":"/"}}
+→ {"jsonrpc":"2.0","id":2,"result":{"entries":[{"name":"报告.docx","isDir":false,"size":18342,"ctimeMs":1794500000000,"mtimeMs":1794500000000,"version":"etag:9b2c…"}]}}
+← {"jsonrpc":"2.0","id":3,"method":"remote/read","params":{"path":"/报告.docx","version":"etag:9b2c…","offset":0,"length":18342,"file":"C:\\…\\cache\\data\\1dd7…-3.bin"}}
+→ {"jsonrpc":"2.0","id":3,"result":{"bytes":18342}}
+← {"jsonrpc":"2.0","id":7,"method":"remote/upload","params":{"path":"/报告.docx","size":18501,"file":"C:\\…\\1dd7…-3.bin","uploadId":"u4","ifVersion":"etag:9b2c…"}}
+→ {"jsonrpc":"2.0","id":5,"method":"upload/commit","params":{"uploadId":"u4"}}
+← {"jsonrpc":"2.0","id":5,"result":{"commit":true}}
+→ {"jsonrpc":"2.0","id":7,"result":{"name":"报告.docx","isDir":false,"size":18501,"mtimeMs":1794500360000,"version":"etag:41fa…"}}
 ← {"jsonrpc":"2.0","method":"upload/done","params":{"path":"/报告.docx","durationMs":312,"pendingUploads":0}}
 → {"jsonrpc":"2.0","id":9,"method":"shutdown","params":{"flushTimeoutMs":15000}}
 ← {"jsonrpc":"2.0","id":9,"result":{"pendingUploads":0}}
 ```
 
-### 请求（宿主 → panfs）
+（`→` 宿主发出，`←` panfs 发出；两个方向的 `id` 各自编号。）
+
+### 请求：宿主 → panfs
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `initialize` | `protocolVersion`（必填）、`clientInfo` | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend` | 必须是第一条请求；之前的其他请求返回 `-32002` |
-| `setCredentials` | `accessToken`、`libraryId`、`spaceId`（必填）、`userToken` | `{}` | 云盘空间凭据（约 30 分钟有效），过期前或收到 `auth/required` 时重新下发 |
+| `initialize` | `protocolVersion`（必填）、`clientInfo` | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend`（`host` / `memory`） | 必须是第一条请求；之前的其他请求返回 `-32002` |
 | `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly` | `mountPoint` | 同一时间只能挂载一个 |
 | `status` | — | `mounted`、`mountPoint`、`pendingUploads` | |
-| `refresh` | — | `{}` | 丢弃目录缓存，下次访问重新列目录 |
+| `refresh` | — | `{}` | 丢弃目录缓存，并立即重试正在退避的失败上传（例如用户刚重新登录） |
+| `upload/commit` | `uploadId` | `commit` | 见上文；只在 `remote/upload` 进行中有意义，未知的 `uploadId` 回答 `false` |
 | `unmount` | `flushTimeoutMs` | `pendingUploads` | 先停止读写，再最多等这么久让待上传文件传完；没传完的留在日志里 |
 | `shutdown` | `flushTimeoutMs` | `pendingUploads` | 卸载（如已挂载）后回复，然后进程退出 |
 
-`mount`、`unmount`、`shutdown` 依次在单独的线程里执行，等待上传期间仍可以处理 `setCredentials` 和 `status`。
+`mount`、`unmount`、`shutdown` 依次在单独的线程里执行，等待上传期间仍可以处理 `status` 和 `remote/*` 的回复。
 
 通知 `exit`（不带 `id`）和关闭 stdin 效果相同：立即卸载、不等上传，然后退出，盘符不会在宿主退出后残留。
 
-### 通知（panfs → 宿主）
+### 请求：panfs → 宿主
+
+路径都以 `/` 开头，相对云盘个人空间根目录。
+
+| 方法 | 参数 | 结果 |
+|---|---|---|
+| `remote/list` | `path` | `entries`：`name`、`isDir`、`size`、`ctimeMs`、`mtimeMs`、`version`（内容版本，如 ETag；变化即内容变了） |
+| `remote/read` | `path`、`version`、`offset`、`length`、`file` | `bytes`：写进 `file` 的字节数；少于 `length` 视为云端文件已变 |
+| `remote/upload` | `path`、`size`、`file`、`uploadId`，`ifAbsent`（云端已存在则视为冲突）或 `ifVersion`（云端版本必须是它） | 新对象的条目（同 `entries` 元素） |
+| `remote/mkdir` | `path` | 新文件夹的条目 |
+| `remote/remove` | `path`、`isDir` | `{}`；进回收站 |
+| `remote/move` | `from`、`to`、`isDir`、`overwrite` | `{}`；包括仅大小写不同的改名 |
+| `remote/quota` | — | `total`、`used`（字节） |
+
+失败时回复 `-32000`，`error.data.reason` 是下列状态名之一，panfs 据此映射成 Windows 错误码并决定是否重试：
+`NotFound`、`PathNotFound`（父文件夹不存在）、`Exists`、`NotEmpty`、`AccessDenied`、`AuthRequired`（需要重新登录）、
+`QuotaExceeded`、`Conflict`（云端版本不符）、`Network`、`Timeout`、`Busy`、`InvalidName`、`IsDirectory`、
+`NotDirectory`、`Cancelled`、`IoError`、`DiskFull`、`InvalidParameter`、`Unknown`。
+`Network`、`Timeout`、`Busy`、`AuthRequired`、`Unknown` 视为暂时性故障：上传退避重试，目录列表沿用缓存。
+
+panfs 不再需要结果时（文件在上传中被改写或删除、卸载）会发 `$/cancelRequest {"id": …}`（与 LSP 相同）。
+宿主应中止这个请求并回复 `-32800`；即使不中止，`upload/commit` 也会拒绝提交。宿主超时未回复时 panfs 按 `Timeout`
+处理（列目录等 60 秒、读 120 秒、上传 120 秒加每 256 KiB 一秒）；宿主断开时所有进行中的请求按 `Network` 失败。
+
+### 通知：panfs → 宿主
 
 | 方法 | 参数 |
 |---|---|
-| `auth/required` | — 凭据缺失或被服务端拒绝，宿主应调用 `setCredentials` |
 | `upload/queued`、`upload/started`、`upload/done`、`upload/failed` | `path`、`pendingUploads`；`started` 带 `size`，`done` 带 `durationMs`，`failed` 带 `reason`（会自动重试） |
 | `file/conflict` | `path`、`savedAs`：云端已被修改，本地版本另存为冲突副本 |
 | `file/deleteFailed` | `path`、`reason`：删除无法同步到云端，条目会重新出现 |
-| `journal/recovered`、`journal/recoverFailed` | `path`（`reason`）：上次未传完的文件继续上传 / 无法恢复 |
+| `journal/recovered`、`journal/recoverFailed` | `path`（`reason`）：上次未传完的文件继续上传 / 无法恢复（数据保留在缓存目录） |
 | `log` | `level`、`message`、`path` |
 
 所有通知的 `pendingUploads` 都是当时的准确值，宿主不需要自己计数。
 
-### 错误
+### 错误（panfs 的回复）
 
 标准错误码：`-32700` 解析错误、`-32600` 无效请求、`-32601` 方法不存在、`-32602` 参数错误、`-32603` 内部错误；
 `-32002` 未初始化（与 LSP 相同）。操作本身失败时返回 `-32000`，原因在 `error.data.reason`：
@@ -140,31 +211,45 @@ stdin 是宿主到 panfs，stdout 是 panfs 到宿主，stderr 只有非结构�
 | `alreadyMounted` / `notMounted` | 状态不符 |
 | `shuttingDown` | 已在关闭 |
 
-凭据只经 stdin 传递，不出现在命令行和日志里。
+panfs 不接触任何凭据。
+
+### 宿主须知
+
+- 不要在回答 panfs 的同一线程里同步访问挂载盘（例如在 Node 主线程里 `readFileSync('Z:\\…')`）：panfs 在等宿主的
+  回复，会互相等待直到超时。异步 I/O 可以，但 Node 的 libuv 线程池默认只有 4 个线程，宿主自己同时对挂载盘发起
+  4 个以上的慢操作时，处理 `remote/read` 所需的文件写入会排队，直到超时。
+- 列目录、读、上传可以并发到达；`remote/read` 里大的范围宜拆开并行下载（J-AIDE 按 4 MiB 拆、每次最多 4 段）。
 
 ## 性能
 
-在校外网络通过真实交大云盘测得（2026-11，单台 Windows 11 机器；直接调用接口单连接下载约 68~78 MB/s）：
+在校外网络通过真实交大云盘测得（2026-11，单台 Windows 11 机器，云端访问由 J-AIDE 的 `pan-cloud-api.ts` 完成；
+直接调用接口单连接下载约 60 MB/s，4 连接约 95 MB/s）：
 
-| 场景 | 优化前 | 现在 | 做法 |
-|---|---|---|---|
-| 上传单个 64 MB 文件 | 12.5 MB/s | 41~48 MB/s | 每个文件 4 个分块并行上传（服务端单连接上传约 17 MB/s）；全局同时最多 8 个分块 |
-| 上传 40 个 16 KB 文件 | 165 ms/个 | 21 ms/个 | 6 个文件并行上传；直接使用启动分块上传时返回的上传地址，每个文件少一次请求 |
-| 冷缓存顺序读 64 MB | 49 MB/s | 64~66 MB/s | 连续读取时预读窗口按 2、4、8、16 MB 翻倍，一次请求取完（每次请求约 30 ms 固定开销）；随机读不预读 |
-| 冷缓存随机读 4 KB | 20 ms | 20 ms | 只取所在的 1 MB 块 |
+| 场景 | 最初 | panfs 自己访问云盘（0.3） | 宿主访问云盘（0.4） | 做法 |
+|---|---|---|---|---|
+| 上传单个 64 MB 文件 | 12.5 MB/s | 32~48 MB/s | 32~41 MB/s | 每个文件 4 个分块并行上传（服务端单连接上传约 17 MB/s）；全局同时最多 8 个分块 |
+| 上传 40 个 16 KB 文件 | 165 ms/个 | 21 ms/个 | 22 ms/个 | 6 个文件并行上传；直接使用启动分块上传时返回的上传地址，每个文件少一次请求 |
+| 冷缓存顺序读 64 MB | 49 MB/s | 64~66 MB/s | 48~54 MB/s | 连续读取时预读窗口按 2、4、8、16 MB 翻倍；宿主把大的范围拆成 4 MiB 并行下载 |
+| 冷缓存随机读 4 KB | 20 ms | 20 ms | 中位数 27 ms | 只取所在的 1 MB 块；宿主复用到存储服务器的连接 |
 
-`--upload-workers` 可调整并行上传的文件数。`uploadDone` 事件的 `detail` 带有实际上传耗时。
+数字受网络波动影响较大（同一测试前后两次可差 30%）。宿主侧要注意：
+
+- 读完整个响应再结束请求。提前中断会关闭连接，下一块就要重新握手（每次读多 25 ms 以上）。
+- 存储请求不要走 axios 默认读取的 `HTTPS_PROXY` 等环境变量：经它的隧道每个请求都新建连接，随机读从约 27 ms 变成
+  45 ms 以上，小文件上传从 22 ms/个变成 34 ms/个。J-AIDE 的存储客户端因此设了 `proxy: false`，代理只按 J-AIDE 的设置。
+
+`--upload-workers` 可调整并行上传的文件数。`upload/done` 通知的 `durationMs` 是实际上传耗时。
 
 ## 测试
 
 | 层次 | 方式 | 结果 |
 |---|---|---|
 | 语义层 | `native/tests/vfs_tests.cpp`，内存后端 + 故障注入；Linux 下跑 ASan/UBSan/TSan，Windows 下 MSVC | 全部通过 |
-| 协议 | `native/tests/rpc_tests.cpp`（分发层）；J-AIDE 的 `pnpm test:pan-mount`（客户端单元测试 + 对真实 panfs.exe 的端到端测试） | 全部通过 |
+| 协议 | `native/tests/rpc_tests.cpp`（双向分发、取消、断开）；J-AIDE 的 `pnpm test:pan-mount`：连接与 `remote/*` 处理的单元测试，以及对真实 panfs.exe 的端到端测试（`--mem`，和以内存云盘作宿主走完整的文件交接） | 全部通过 |
 | WinFsp 挂载 | `scripts/smoke-test.ps1 -Drive J:`，对 `panfs.exe --mem` 挂载的盘做 37 项读写、覆盖、截断、改名、安全保存、删除、共享模式、大目录检查；PowerShell 5.1 和 7 各跑一遍 | 37/37 |
 | WinFsp 挂载 | WinFsp 官方 [winfsp-tests](https://github.com/winfsp/winfsp/releases) 2.1，`--external --resilient`，每个用例单独进程 | 56/78，其余 22 项见下 |
-| 真实云盘 | 冒烟测试（`-ManyFiles 50`），只读检查（配额、列目录、部分读取与直接下载比对 SHA-256） | 37/37 |
-| 真实云盘 | 上传路径：每步等上传完成后绕过挂载盘直接调接口校验。覆盖中文名、空文件、9 MB 分块上传、局部修改后重传、改名 / 仅大小写改名 / 移动 / 文件夹改名、安全保存、云端被删时生成冲突副本、凭据被拒后自动恢复、Office 锁文件不上传、开着的文件空闲后上传、删除，以及结束时本地日志为空 | 23/23 |
+| 真实云盘 | 以 J-AIDE 的 `pan-cloud-api.ts` 作宿主：冒烟测试 | 37/37 |
+| 真实云盘 | 同上，上传路径：每步等上传完成后绕过挂载盘直接调接口校验。覆盖中文名、空文件、9 MB 分块上传、局部修改后重传、改名 / 仅大小写改名 / 移动 / 文件夹改名、安全保存、云端被删时生成冲突副本、凭据失效期间照常新建文件且重新登录后立即补传、Office 锁文件不上传、开着的文件空闲后上传、删除，以及结束时本地日志为空 | 28/28 |
 
 失败的 22 项都是按设计不支持的功能：备用数据流 `stream_*`（15 项）、重解析点 `reparse_*`（4 项）、
 ACL 相关的 `setsecurity_test`、`create_notraverse_test`、`getfileattr_test`（3 项）。
@@ -183,13 +268,14 @@ winfsp-tests-x64 --external --resilient rename_test
 - 云端文件名里 Windows 不允许的字符（`: * ? " < > |` 等）显示为 Unicode 私有区字符。
 - 不支持硬链接、符号链接 / 重解析点、备用数据流、ACL（固定为所有人完全控制）。
 - 修改时间和文件属性只在本次挂载内保持。
-- 同一文件的并发读写是串行的；上传是单线程的。
+- 同一文件的并发读写是串行的。
 - 写入中途（还没关闭或刷盘）进程崩溃，这部分改动会丢失。
 
 ## 尚未验证
 
 - 资源管理器和 Office 的交互使用：目前只用脚本和测试套件验证过。
-- 在 J-AIDE 里登录后点「挂载到本地」的完整流程，以及长时间运行（空间凭据 30 分钟过期，由 J-AIDE 提前刷新）。
+- 在 J-AIDE 界面里登录后点「挂载到本地」的完整流程（云端代码已在 Electron 之外、以同样的 J-AIDE 模块验证过），
+  以及长时间运行。
 
 ## 许可证
 

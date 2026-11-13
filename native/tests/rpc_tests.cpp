@@ -1,6 +1,11 @@
 // JSON-RPC 2.0 dispatcher tests.
 // Build (Linux): g++ -std=c++20 -pthread src/rpc/jsonrpc.cpp tests/rpc_tests.cpp -o rpc_tests
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -81,8 +86,8 @@ static void testInitialization() {
 
     h.server.handleLine(R"({"jsonrpc":"2.0","id":1,"method":"status"})");
     CHECK(h.lastCode() == kServerNotInitialized);
-    h.server.handleLine(R"({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":1}})");
-    CHECK(h.last()["result"]["protocolVersion"] == 1);
+    h.server.handleLine(R"({"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":2}})");
+    CHECK(h.last()["result"]["protocolVersion"] == kProtocolVersion);
     h.server.handleLine(R"({"jsonrpc":"2.0","id":3,"method":"status"})");
     CHECK(h.last()["result"]["mounted"] == false);
 }
@@ -153,11 +158,153 @@ static void testParams() {
     CHECK(h.last()["result"]["timeout"] == 30 && h.last()["result"]["ro"] == true);
 }
 
+// One direction of a pipe: messages are delivered on a separate thread, like
+// two processes connected by stdio.
+class Pipe {
+public:
+    explicit Pipe(Server*& target) : target_(target), thread_([this] { run(); }) {}
+    ~Pipe() {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+    void push(const json& m) {
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            q_.push_back(m.dump());
+        }
+        cv_.notify_all();
+    }
+    std::vector<json> seen() {
+        std::lock_guard<std::mutex> g(mu_);
+        return seen_;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::string line;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !q_.empty(); });
+                if (q_.empty()) return;
+                line = std::move(q_.front());
+                q_.pop_front();
+                seen_.push_back(json::parse(line));
+            }
+            target_->handleLine(line);
+        }
+    }
+    Server*& target_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    std::vector<json> seen_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+
+static void testOutgoingCalls() {
+    Server* hostPtr = nullptr;
+    Server* fsPtr = nullptr;
+    // Pipes are stopped explicitly before the servers go away (end of test).
+    auto toHost = std::make_unique<Pipe>(hostPtr);
+    auto toFs = std::make_unique<Pipe>(fsPtr);
+    std::vector<std::thread> hostThreads;
+    std::mutex hostThreadsMu;
+    Server fs([&](const json& m) { toHost->push(m); });
+    Server host([&](const json& m) { toFs->push(m); });
+    fsPtr = &fs;
+    hostPtr = &host;
+    host.setInitialized();
+
+    std::atomic<bool> cancelSeen{false};
+    std::mutex slowMu;
+    Responder slow;
+    host.on("remote/echo", [](const json& p, const Responder& r) { r.ok(p); });
+    host.on("remote/fail", [](const json&, const Responder& r) {
+        r.failReason("NotFound", "no such file", {{"path", "/x"}});
+    });
+    host.on("remote/never", [](const json&, const Responder&) {});
+    host.on("remote/slow", [&](const json&, const Responder& r) {
+        std::lock_guard<std::mutex> g(slowMu);
+        slow = r;
+    });
+    host.on("$/cancelRequest", [&](const json&, const Responder&) {
+        cancelSeen = true;
+        std::lock_guard<std::mutex> g(slowMu);
+        slow.fail(kRequestCancelled, "cancelled");
+    });
+    // Nested: the host calls back into panfs while handling a request.
+    fs.setInitialized();
+    fs.on("upload/commit", [](const json& p, const Responder& r) { r.ok({{"commit", p["n"] == 1}}); });
+    host.on("remote/upload", [&](const json&, const Responder& r) {
+        std::lock_guard<std::mutex> g(hostThreadsMu);
+        hostThreads.emplace_back([&host, r] {
+            CallResult c = host.call("upload/commit", {{"n", 1}}, 2000);
+            r.ok({{"committed", c.ok && c.result["commit"] == true}});
+        });
+    });
+
+    CallResult a = fs.call("remote/echo", {{"path", "/a"}}, 2000);
+    CHECK(a.ok && a.result["path"] == "/a");
+    CallResult b = fs.call("remote/fail", json::object(), 2000);
+    CHECK(!b.ok && b.code == kRequestFailed && b.reason() == "NotFound" && b.message == "no such file");
+    CallResult c = fs.call("remote/never", json::object(), 200);
+    CHECK(!c.ok && c.code == kCallTimeout);
+    CallResult d = fs.call("remote/upload", json::object(), 2000);
+    CHECK(d.ok && d.result["committed"] == true);
+
+    auto start = std::chrono::steady_clock::now();
+    std::atomic<bool> stopNow{false};
+    std::thread trigger([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stopNow = true;
+    });
+    CallResult e = fs.call("remote/slow", json::object(), 5000, [&] { return stopNow.load(); });
+    trigger.join();
+    CHECK(cancelSeen.load() && !e.ok && e.code == kRequestCancelled);
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+    bool sentCancel = false;
+    for (auto& m : toHost->seen())
+        if (m.value("method", "") == "$/cancelRequest" && !m.contains("id")) sentCancel = true;
+    CHECK(sentCancel);
+
+    // Concurrent calls from several threads get their own replies.
+    std::vector<std::thread> ts;
+    std::atomic<int> good{0};
+    for (int i = 0; i < 8; i++)
+        ts.emplace_back([&, i] {
+            CallResult r = fs.call("remote/echo", {{"i", i}}, 2000);
+            if (r.ok && r.result["i"] == i) good++;
+        });
+    for (auto& t : ts) t.join();
+    CHECK(good.load() == 8);
+
+    // The host going away fails waiting and later calls immediately.
+    std::thread late([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        fs.disconnect();
+    });
+    CallResult f = fs.call("remote/never", json::object(), 5000);
+    late.join();
+    CHECK(!f.ok && f.code == kDisconnected);
+    CHECK(fs.call("remote/echo", json::object(), 1000).code == kDisconnected);
+
+    for (auto& t : hostThreads) t.join();
+    toHost.reset();
+    toFs.reset();
+}
+
 int main() {
     testFraming();
     testInitialization();
     testResponders();
     testParams();
+    testOutgoingCalls();
     std::cout << (g_failed ? "FAILED: " : "all passed, failures: ") << g_failed << "\n";
     return g_failed ? 1 : 0;
 }
