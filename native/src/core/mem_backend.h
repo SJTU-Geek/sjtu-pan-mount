@@ -71,6 +71,7 @@ public:
     std::atomic<int> streamOpens{0}, streamParts{0}, streamFinishes{0}, streamAborts{0};
     std::atomic<int> streamPartsActive{0}, maxStreamPartsActive{0};
     size_t openStreams();
+    int listCallsFor(const std::string& dir);  // listing requests for one directory
     std::atomic<int> activeUploads{0}, maxActiveUploads{0};
     uint64_t quotaTotal = 100ull << 30;
 
@@ -81,6 +82,7 @@ private:
         std::map<int, std::string> parts;
     };
     std::map<std::string, Stream> streams_;
+    std::map<std::string, int> listCallsByDir_;
     int nextStream_ = 1;
     Status checkTargetLocked(const std::string& path, const UploadCondition& cond);
     struct Obj {

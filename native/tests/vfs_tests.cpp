@@ -945,7 +945,7 @@ static void testProgressiveListing() {
     f.vfs->invalidateAll();
     CHECK(list("/").size() == 4);  // root listed again first
     f.be->listDelayMs = 100;
-    int calls0 = f.be->listCalls.load();
+    int calls0 = f.be->listCallsFor("/big5");
     {
         std::vector<std::thread> ts;
         std::atomic<int> short_{0};
@@ -957,7 +957,7 @@ static void testProgressiveListing() {
         CHECK(short_ == 0);
     }
     CHECK_ST(f.vfs->getInfo("/big5/" + name(N - 1), fi), Status::Ok);
-    CHECK(f.be->listCalls.load() - calls0 == (N + 49) / 50);  // each page once
+    CHECK(f.be->listCallsFor("/big5") - calls0 == (N + 49) / 50);  // each page once
     f.be->listDelayMs = 0;
 
     // Unmounting while pages are on their way.

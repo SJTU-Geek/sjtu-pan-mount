@@ -67,6 +67,7 @@ Status MemBackend::list(const std::string& dir, std::vector<RemoteEntry>& out) {
     {
         std::lock_guard<std::mutex> g(mu_);
         listCalls++;
+        listCallsByDir_[dir]++;
         if (Status s = fault("list"); s != Status::Ok) return s;
         auto it = objs_.find(dir);
         if (it == objs_.end() || !it->second.isDir) return Status::NotFound;
@@ -304,6 +305,12 @@ Status MemBackend::streamFinish(const std::string& streamId, uint64_t size, Remo
 void MemBackend::streamAbort(const std::string& streamId) {
     std::lock_guard<std::mutex> g(mu_);
     if (streams_.erase(streamId)) streamAborts++;
+}
+
+int MemBackend::listCallsFor(const std::string& dir) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = listCallsByDir_.find(dir);
+    return it == listCallsByDir_.end() ? 0 : it->second;
 }
 
 size_t MemBackend::openStreams() {
