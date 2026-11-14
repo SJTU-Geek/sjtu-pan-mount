@@ -12,12 +12,19 @@ struct FsHostOptions {
     std::wstring mountPoint;       // "P:" or a directory; empty = first free drive letter
     std::wstring volumeLabel = L"交大云盘";
     bool readOnly = false;
+    // Mount as a network file system (UNC prefix kNetworkPrefix): Windows and
+    // most applications treat it as a network drive (no indexing, no thumbnail
+    // pre-scans, longer timeouts) instead of a local disk.
+    bool network = false;
     // Mark files with FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS so that Explorer
     // does not download them just to draw thumbnails.
     bool recallAttribute = false;
     std::wstring debugLogPath;     // WinFsp request trace; empty = off
     unsigned threads = 16;
 };
+
+// UNC name of the drive when mounted as a network file system.
+inline constexpr const wchar_t* kNetworkPrefix = L"\\sjtu-pan\\pan";
 
 class FsHost {
 public:

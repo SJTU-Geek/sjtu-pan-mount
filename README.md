@@ -140,7 +140,13 @@ panfs.exe --cache-dir D:\cache    # 云端操作交给宿主（remote/* 请求�
 panfs.exe --mem                   # 内存演示后端，不需要宿主应答，用来验证 WinFsp 这一层
 ```
 
-其余参数见 `panfs.exe --help`（缓存上限、目录缓存时间、并行上传数等）。挂载点、卷标、只读在 `mount` 请求里指定。
+其余参数见 `panfs.exe --help`（缓存上限、目录缓存时间、并行上传数等）。挂载点、卷标、只读、本地 / 网络磁盘在 `mount` 请求里指定。
+
+`panfs.exe --list-drives` 输出可用于挂载的盘符后退出（`{"free":["G:",…],"used":["C:",…]}`；记住但当前未连接的网络盘也算占用），
+宿主用它让用户选盘符，不需要先挂载。
+
+挂载为网络磁盘（`network: true`）时，Windows 把它当成网络驱动器：资源管理器、搜索索引和多数软件不会主动扫描它
+（不预读缩略图、不建索引）。实测与本地磁盘方式一样快，也可以用 UNC 路径 `\\sjtu-pan\pan` 访问。
 
 ## 与宿主的协议
 
@@ -213,7 +219,7 @@ panfs 以共享读写方式打开缓存文件，并保证交接期间不改动�
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
 | `initialize` | `protocolVersion`（必填）、`clientInfo`、`capabilities.uploadReuse.partSize`（宿主能复用没改动的上传分块时给出分块大小，须是 1 MiB 的整数倍） | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend`（`host` / `memory`）、`capabilities.uploadReuse` | 必须是第一条请求；之前的其他请求返回 `-32002` |
-| `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly` | `mountPoint` | 同一时间只能挂载一个 |
+| `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly`、`network`（挂载为网络磁盘，UNC 名 `\\sjtu-pan\pan`） | `mountPoint` | 同一时间只能挂载一个 |
 | `status` | — | `mounted`、`mountPoint`、`pendingUploads` | |
 | `refresh` | — | `{}` | 丢弃目录缓存，并立即重试正在退避的失败上传（例如用户刚重新登录） |
 | `upload/commit` | `uploadId` | `commit` | 见上文；只在 `remote/upload` 进行中有意义，未知的 `uploadId` 回答 `false` |

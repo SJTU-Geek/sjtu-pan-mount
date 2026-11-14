@@ -483,8 +483,10 @@ long FsHost::mount(std::string& error) {
     vp.UmFileContextIsUserContext2 = 1;
     wcscpy_s(vp.FileSystemName, sizeof vp.FileSystemName / sizeof(WCHAR), L"PanFS");
 
-    wchar_t device[] = L"" FSP_FSCTL_DISK_DEVICE_NAME;
-    NTSTATUS st = FspFileSystemCreate(device, &vp, &kInterface, &fs_);
+    wchar_t disk[] = L"" FSP_FSCTL_DISK_DEVICE_NAME;
+    wchar_t net[] = L"" FSP_FSCTL_NET_DEVICE_NAME;
+    if (opt_.network) wcscpy_s(vp.Prefix, sizeof vp.Prefix / sizeof(WCHAR), kNetworkPrefix);
+    NTSTATUS st = FspFileSystemCreate(opt_.network ? net : disk, &vp, &kInterface, &fs_);
     if (!NT_SUCCESS(st)) {
         fs_ = nullptr;
         error = "FspFileSystemCreate failed";

@@ -20,6 +20,8 @@
 #include <fcntl.h>
 #include <io.h>
 #include <shlobj.h>
+#include <winnetwk.h>
+#pragma comment(lib, "mpr.lib")
 
 #include <atomic>
 #include <condition_variable>
@@ -79,6 +81,26 @@ void fillDemo(MemBackend& be) {
     be.put("/文档/big.bin", big);
 }
 
+// --list-drives: drive letters a mount can use, as one JSON line. Letters of
+// remembered network connections that are not connected right now count as
+// used: Windows would reconnect them.
+void listDrives() {
+    DWORD mask = GetLogicalDrives();
+    json free = json::array(), used = json::array();
+    for (int i = 2; i < 26; i++) {  // C: .. Z: (A: and B: are left alone)
+        wchar_t local[3] = {static_cast<wchar_t>(L'A' + i), L':', 0};
+        bool taken = (mask & (1u << i)) != 0;
+        if (!taken) {
+            wchar_t remote[1024];
+            DWORD len = 1024;
+            DWORD r = WNetGetConnectionW(local, remote, &len);
+            taken = r == NO_ERROR || r == ERROR_CONNECTION_UNAVAIL || r == ERROR_MORE_DATA;
+        }
+        (taken ? used : free).push_back(std::string{static_cast<char>('A' + i), ':'});
+    }
+    writeMessage({{"free", free}, {"used", used}});
+}
+
 void usage() {
     fputs(
         "panfs.exe [options]   (controlled with JSON-RPC 2.0 over stdin/stdout)\n"
@@ -92,6 +114,7 @@ void usage() {
         "  --recall-attr          flag files as recall-on-data-access (no Explorer thumbnails)\n"
         "  --debug-log <file>     write a WinFsp request trace\n"
         "  --mem                  use an in-memory demo backend instead of the host\n"
+        "  --list-drives          print the drive letters a mount can use and exit\n"
         "  --version              print the version and exit\n",
         stderr);
 }
@@ -284,10 +307,11 @@ private:
     void mount(const json& p, const rpc::Responder& r) {
         std::lock_guard<std::timed_mutex> lk(lifeMu_);
         std::string mountPoint, label;
-        bool readOnly = cfg_.vfs.readOnly;
+        bool readOnly = cfg_.vfs.readOnly, network = false;
         if (!rpc::getString(p, "mountPoint", mountPoint, false, r)) return;
         if (!rpc::getString(p, "volumeLabel", label, false, r)) return;
         if (!rpc::getBool(p, "readOnly", readOnly, r)) return;
+        if (!rpc::getBool(p, "network", network, r)) return;
         if (shuttingDown_) return r.failReason("shuttingDown", "shutdown is in progress");
         if (auto m = current()) {
             return r.failReason("alreadyMounted", "already mounted at " + m->mountPoint,
@@ -307,6 +331,7 @@ private:
         }
         FsHostOptions fo = cfg_.host;
         fo.readOnly = readOnly;
+        fo.network = network;
         fo.mountPoint = utf8ToWide(mountPoint);
         if (!label.empty()) fo.volumeLabel = utf8ToWide(label);
         auto host = std::make_shared<FsHost>(*vfs, fo);
@@ -379,7 +404,10 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--recall-attr") cfg.host.recallAttribute = true;
         else if (a == L"--debug-log") cfg.host.debugLogPath = next();
         else if (a == L"--mem") cfg.mem = true;
-        else if (a == L"--version") {
+        else if (a == L"--list-drives") {
+            listDrives();
+            return 0;
+        } else if (a == L"--version") {
             fputs("panfs " PANFS_VERSION "\n", stdout);
             return 0;
         } else {
