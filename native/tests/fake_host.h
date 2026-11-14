@@ -87,6 +87,7 @@ public:
         backend_ = std::make_shared<HostBackend>(fs_);
         backend_->attach();
         backend_->setReusePartSize(reusePartSize);
+        backend_->setStreamPartSize(store_->streamPartBytes.load());  // as the store supports
         registerHost();
     }
 
@@ -184,6 +185,36 @@ private:
         host_.on("remote/upload", [this](const json& p, const rpc::Responder& r) {
             auto flag = cancelFlag(r.id());
             async([this, p, r, flag] { upload(p, r, *flag); });
+        });
+        host_.on("remote/streamOpen", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                UploadCondition cond;
+                cond.expectAbsent = p.value("ifAbsent", false);
+                cond.expectedVersion = p.value("ifVersion", "");
+                std::string id;
+                Status s = store_->streamOpen(p.value("path", ""), p.value("file", ""),
+                                              p.value("sizeHint", uint64_t{0}), cond, id);
+                reply(r, s, {{"streamId", id}});
+            });
+        });
+        host_.on("remote/streamPart", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                reply(r, store_->streamPart(p.value("streamId", ""), p.value("part", 0),
+                                            p.value("offset", uint64_t{0}), p.value("length", uint64_t{0})));
+            });
+        });
+        host_.on("remote/streamFinish", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                RemoteEntry e;
+                Status s = store_->streamFinish(p.value("streamId", ""), p.value("size", uint64_t{0}), e);
+                reply(r, s, entryJson(e));
+            });
+        });
+        host_.on("remote/streamAbort", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                store_->streamAbort(p.value("streamId", ""));
+                reply(r, Status::Ok);
+            });
         });
         host_.on("remote/copy", [this](const json& p, const rpc::Responder& r) {
             async([this, p, r] {

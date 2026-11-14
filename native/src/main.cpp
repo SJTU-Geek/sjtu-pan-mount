@@ -286,18 +286,23 @@ private:
         }
         // The host can reuse unchanged upload parts (server-side copy): it tells
         // us its part size, a multiple of our 1 MiB block.
-        uint64_t partSize = 0;
+        uint64_t partSize = 0, streamPart = 0;
         if (p.contains("capabilities") && p["capabilities"].is_object()) {
             const json& reuse = p["capabilities"].value("uploadReuse", json::object());
             if (reuse.is_object()) partSize = reuse.value("partSize", uint64_t{0});
+            // And it can upload a file part by part while it is being written.
+            const json& stream = p["capabilities"].value("uploadStream", json::object());
+            if (stream.is_object()) streamPart = stream.value("partSize", uint64_t{0});
         }
         bool reuse = hostBackend_ && partSize >= Vfs::kBlock && partSize % Vfs::kBlock == 0;
         if (reuse) hostBackend_->setReusePartSize(partSize);
+        bool stream = hostBackend_ && streamPart >= Vfs::kBlock && streamPart % Vfs::kBlock == 0;
+        if (stream) hostBackend_->setStreamPartSize(streamPart);
         server_.setInitialized();
         r.ok({{"protocolVersion", rpc::kProtocolVersion},
               {"serverInfo", {{"name", "panfs"}, {"version", PANFS_VERSION}}},
               {"capabilities",
-               {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "host"}, {"uploadReuse", reuse}}}});
+               {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "host"}, {"uploadReuse", reuse}, {"uploadStream", stream}}}});
     }
 
     void status(const rpc::Responder& r) {

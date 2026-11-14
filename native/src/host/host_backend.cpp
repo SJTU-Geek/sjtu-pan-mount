@@ -162,6 +162,39 @@ Status HostBackend::copyFile(const std::string& from, const std::string& fromVer
     return Status::Ok;
 }
 
+Status HostBackend::streamOpen(const std::string& path, const std::string& file,
+                               uint64_t sizeHint, const UploadCondition& cond,
+                               std::string& streamId) {
+    json params = {{"path", path}, {"file", file}, {"sizeHint", sizeHint}};
+    if (cond.expectAbsent) params["ifAbsent"] = true;
+    if (!cond.expectedVersion.empty()) params["ifVersion"] = cond.expectedVersion;
+    rpc::CallResult r = peer_.call("remote/streamOpen", params, metaTimeoutMs);
+    if (!r.ok) return r.code == rpc::kMethodNotFound ? Status::Unknown : toStatus(r);
+    streamId = r.result.value("streamId", "");
+    return streamId.empty() ? Status::Unknown : Status::Ok;
+}
+
+Status HostBackend::streamPart(const std::string& streamId, int part, uint64_t off, uint64_t len) {
+    int timeout = static_cast<int>(std::min<uint64_t>(120000 + len / 256, 3600 * 1000));  // as uploads
+    return toStatus(peer_.call(
+        "remote/streamPart",
+        {{"streamId", streamId}, {"part", part}, {"offset", off}, {"length", len}}, timeout));
+}
+
+Status HostBackend::streamFinish(const std::string& streamId, uint64_t size, RemoteEntry& out) {
+    rpc::CallResult r =
+        peer_.call("remote/streamFinish", {{"streamId", streamId}, {"size", size}}, metaTimeoutMs);
+    if (!r.ok) return toStatus(r);
+    out = toEntry(r.result);
+    out.isDir = false;
+    if (!r.result.contains("size")) out.size = size;
+    return Status::Ok;
+}
+
+void HostBackend::streamAbort(const std::string& streamId) {
+    peer_.call("remote/streamAbort", {{"streamId", streamId}}, metaTimeoutMs);
+}
+
 Status HostBackend::mkdir(const std::string& path, RemoteEntry& out) {
     rpc::CallResult r = peer_.call("remote/mkdir", {{"path", path}}, metaTimeoutMs);
     if (!r.ok) return toStatus(r);

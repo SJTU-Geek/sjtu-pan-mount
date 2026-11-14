@@ -37,6 +37,12 @@ struct VfsOptions {
     int openIdleMs = 30000;               // upload a file that stays open once unmodified this long
     int uploadWorkers = 6;                // files uploaded concurrently (6 ~ a browser per host)
     int listWorkers = 4;                  // pages of large directory listings fetched concurrently
+    // Streaming uploads (backends with streamPartSize()): a file being written
+    // waits while this many parts are still on their way, ...
+    int streamWindowParts = 4;
+    int streamWorkers = 8;                // parts in flight over all files
+    int maxStreams = 4;                   // files streaming at once (others upload after close)
+    int streamFinishWaitMs = 600000;      // ... and closing it waits for the upload this long at most
     int retryBaseMs = 2000;
     int retryMaxMs = 300000;
     bool readOnly = false;
@@ -83,6 +89,7 @@ struct DirChange {
 struct Node;
 using NodePtr = std::shared_ptr<Node>;
 struct ListJob;
+struct UploadStream;
 
 // Who opens a file (WinFsp tells the process and the granted access). Lets the
 // Vfs recognise a process copying one cloud file into a new one.
@@ -102,6 +109,7 @@ struct CopyCandidate {
 struct OpenFile {
     NodePtr node;
     Opener who;
+    bool writer = false;  // counted in the node's writers
 };
 
 class Vfs {
@@ -187,6 +195,22 @@ private:
     Status awaitListingLocked(std::unique_lock<std::mutex>& lk, const NodePtr& dir);
     void listerLoop();
     void notifyChanges(const std::vector<DirChange>& changes);
+
+    // Streaming uploads (SJTU-Geek/J-AIDE#84).
+    Status writeLocked(const NodePtr& n, uint64_t off, size_t len, const char* buf, bool toEof,
+                       bool constrained, size_t& transferred, FileInfo& info,
+                       std::shared_ptr<UploadStream>& opening);
+    void noteStreamWriteLocked(const NodePtr& n, uint64_t off, uint64_t len,
+                               std::shared_ptr<UploadStream>& opening);  // io and mu_ held
+    void openStream(const NodePtr& n, const std::shared_ptr<UploadStream>& st);
+    void pumpStreamLocked(const NodePtr& n);
+    void breakStreamLocked(Node* n);
+    void retireStreamLocked(UploadStream& st);
+    void awaitStreamWindow(const NodePtr& n);
+    Status finishStream(const NodePtr& n, uint64_t gen, uint64_t size, RemoteEntry& out);
+    void finishOnClose(const NodePtr& n);
+    void releaseWriter(OpenFile* h, bool& last);
+    void streamLoop();
     std::string pathOfLocked(const Node* n) const;
     void fillInfoLocked(const Node* n, FileInfo& info) const;
     void detachLocked(const NodePtr& n);
@@ -264,6 +288,18 @@ private:
     std::vector<std::thread> listers_;
     std::mutex changeMu_;
     std::function<void(const std::vector<DirChange>&)> onChange_;
+
+    struct StreamTask {
+        NodePtr node;
+        std::shared_ptr<UploadStream> stream;
+        int part = 0;
+        uint64_t off = 0, len = 0;
+        std::string abortId;  // set: drop that stream instead
+    };
+    std::deque<StreamTask> streamQueue_;
+    std::condition_variable streamWorkCv_, streamCv_;
+    std::vector<std::thread> streamers_;
+    int activeStreams_ = 0;
 
     uint64_t quotaTotal_ = 0, quotaUsed_ = 0;
     Clock::time_point quotaAt_{};

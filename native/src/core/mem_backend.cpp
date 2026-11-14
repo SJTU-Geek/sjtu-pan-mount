@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace panfs {
@@ -213,6 +215,100 @@ Status MemBackend::copyFile(const std::string& from, const std::string& fromVers
         return Status::Timeout;
     }
     return s;
+}
+
+Status MemBackend::checkTargetLocked(const std::string& path, const UploadCondition& cond) {
+    auto parent = objs_.find(parentPath(path));
+    if (parent == objs_.end() || !parent->second.isDir) return Status::PathNotFound;
+    auto it = objs_.find(path);
+    if (it != objs_.end()) {
+        if (it->second.isDir) return Status::Exists;
+        if (cond.expectAbsent) return Status::Conflict;
+        if (!cond.expectedVersion.empty() &&
+            cond.expectedVersion != "v" + std::to_string(it->second.ver))
+            return Status::Conflict;
+    } else if (!cond.expectedVersion.empty()) {
+        return Status::Conflict;
+    }
+    return Status::Ok;
+}
+
+Status MemBackend::streamOpen(const std::string& path, const std::string& file, uint64_t,
+                              const UploadCondition& cond, std::string& streamId) {
+    std::lock_guard<std::mutex> g(mu_);
+    streamOpens++;
+    if (Status s = fault("streamOpen"); s != Status::Ok) return s;
+    if (Status s = checkTargetLocked(path, cond); s != Status::Ok) return s;
+    streamId = "s" + std::to_string(nextStream_++);
+    streams_[streamId] = Stream{path, file, cond, {}};
+    return Status::Ok;
+}
+
+Status MemBackend::streamPart(const std::string& streamId, int part, uint64_t off, uint64_t len) {
+    struct Active {
+        MemBackend* b;
+        explicit Active(MemBackend* self) : b(self) {
+            int now = ++b->streamPartsActive;
+            int seen = b->maxStreamPartsActive.load();
+            while (now > seen && !b->maxStreamPartsActive.compare_exchange_weak(seen, now)) {
+            }
+        }
+        ~Active() { --b->streamPartsActive; }
+    } active(this);
+    std::string file;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (Status s = fault("streamPart"); s != Status::Ok) return s;
+        auto it = streams_.find(streamId);
+        if (it == streams_.end()) return Status::Cancelled;
+        file = it->second.file;
+    }
+    if (int d = streamPartDelayMs.load(); d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
+    // Like a host: read the part from the cache file.
+    std::string data(len, '\0');
+    std::ifstream in(std::filesystem::path(std::u8string(file.begin(), file.end())), std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(off));
+    in.read(data.data(), static_cast<std::streamsize>(len));
+    if (static_cast<uint64_t>(in.gcount()) != len) return Status::IoError;
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = streams_.find(streamId);
+    if (it == streams_.end()) return Status::Cancelled;
+    it->second.parts[part] = std::move(data);
+    streamParts++;
+    return Status::Ok;
+}
+
+Status MemBackend::streamFinish(const std::string& streamId, uint64_t size, RemoteEntry& out) {
+    std::string data;
+    UploadCondition cond;
+    std::string path;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (Status s = fault("streamFinish"); s != Status::Ok) return s;
+        auto it = streams_.find(streamId);
+        if (it == streams_.end()) return Status::Cancelled;
+        int expect = 1;
+        for (auto& [n, d] : it->second.parts) {
+            if (n != expect++) return Status::InvalidParameter;  // a part is missing
+            data += d;
+        }
+        path = it->second.path;
+        cond = it->second.cond;
+        streams_.erase(it);
+        streamFinishes++;
+    }
+    if (data.size() != size) return Status::InvalidParameter;
+    return commitData(path, data, cond, out);
+}
+
+void MemBackend::streamAbort(const std::string& streamId) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (streams_.erase(streamId)) streamAborts++;
+}
+
+size_t MemBackend::openStreams() {
+    std::lock_guard<std::mutex> g(mu_);
+    return streams_.size();
 }
 
 Status MemBackend::mkdir(const std::string& path, RemoteEntry& out) {

@@ -54,6 +54,11 @@ struct Node : std::enable_shared_from_this<Node> {
     Status listStatus = Status::Ok;  // of the last listing job
 
     // ---- upload state (guarded by Vfs::mu_) ----
+    bool streamable = false;         // its content is only what is written here: may stream
+    uint64_t streamFill = 0;         // bytes written in order from the start
+    std::shared_ptr<UploadStream> stream;
+    int writers = 0;                 // handles with write access, not cleaned up yet
+    bool finishNow = false;          // last writer gone: upload without the open-file hold
     bool uploading = false;
     bool announced = false;          // uploadQueued emitted for the current queue entry
     std::atomic<bool> cancelUpload{false};
@@ -73,6 +78,9 @@ struct Node : std::enable_shared_from_this<Node> {
     // those written while a candidate could not be compared (checked before upload).
     std::vector<CopyCandidate> copyFrom;
     std::map<uint64_t, uint64_t> copyDone, copyPending;  // start -> end, merged
+    // Streaming upload (SJTU-Geek/J-AIDE#84): a new or truncated file goes up
+    // part by part while it is being written. `filled` (io): ranges written since.
+    std::map<uint64_t, uint64_t> filled;
     // Remote bytes below this offset are still meaningful. Blocks that start at
     // or beyond it never need fetching (they are local data or zeros).
     uint64_t hydrateLimit = 0;
@@ -82,6 +90,16 @@ struct Node : std::enable_shared_from_this<Node> {
     std::atomic<uint64_t> lastUse{0};      // Vfs::useTick_ at the last open / read / upload
     std::atomic<int64_t> lastUseMs{0};     // ... and when (steady clock), for idle expiry
     bool dropOnClose = false;              // uploaded while open: drop the local copy on close (mu_)
+};
+
+// A file uploading part by part while it is written. Guarded by Vfs::mu_.
+struct UploadStream {
+    std::string id;         // from the backend; empty while being opened
+    bool failed = false;    // broken off: the whole-file upload takes over
+    bool counted = true;    // in Vfs::activeStreams_
+    uint64_t queued = 0;    // [0, queued) handed to the backend as parts
+    uint64_t inFlight = 0;  // bytes of parts not answered yet
+    int parts = 0;
 };
 
 // One listing of a directory: its first page is fetched by the caller of
@@ -141,6 +159,18 @@ bool isLocalOnlyName(const std::string& name) {
         return true;
     return false;
 }
+
+// Temporary files of a safe save ("write ~WRL0001.tmp, then rename it over the
+// document"): not streamed, else the temporary name would be committed in the
+// cloud first and the rename would replace the document without the version
+// check of a normal upload.
+bool isTempName(const std::string& name) {
+    if (!name.empty() && name[0] == '~') return true;
+    std::string low = lowerKey(name);
+    return low.size() >= 4 && low.compare(low.size() - 4, 4, ".tmp") == 0;
+}
+
+bool streamableName(const std::string& name) { return !isLocalOnlyName(name) && !isTempName(name); }
 
 // Antivirus scanners briefly open freshly written files; Windows then refuses
 // renames and deletes with a sharing violation. Retry for up to ~2 s.
@@ -267,6 +297,9 @@ Status Vfs::start() {
     if (opt_.cacheIdleMs > 0) janitor_ = std::thread([this] { janitorLoop(); });
     for (int i = 0; i < std::max(1, opt_.listWorkers); i++)
         listers_.emplace_back([this] { listerLoop(); });
+    if (backend_->streamPartSize() > 0)
+        for (int i = 0; i < std::max(1, opt_.streamWorkers); i++)
+            streamers_.emplace_back([this] { streamLoop(); });
     return Status::Ok;
 }
 
@@ -281,12 +314,18 @@ void Vfs::stop() {
     janitorCv_.notify_all();
     listWorkCv_.notify_all();
     listDoneCv_.notify_all();
+    streamWorkCv_.notify_all();
+    streamCv_.notify_all();
+    uploadCv_.notify_all();
     for (auto& w : workers_)
         if (w.joinable()) w.join();
     workers_.clear();
     for (auto& w : listers_)
         if (w.joinable()) w.join();
     listers_.clear();
+    for (auto& w : streamers_)
+        if (w.joinable()) w.join();
+    streamers_.clear();
     {
         std::lock_guard<std::mutex> g(mu_);
         listQueue_.clear();
@@ -343,6 +382,7 @@ void Vfs::detachLocked(const NodePtr& n) {
             x->parent = nullptr;
             x->deleted = true;
             x->cancelUpload = true;
+            breakStreamLocked(x.get());
             pending_.erase(x);
             for (auto& [k, c] : x->children) mark(c, joinPath(p, c->name));
             x->children.clear();
@@ -714,6 +754,10 @@ Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info, const Op
     if (who.pid && who.readsData && !who.writesData) noteReaderLocked(n, who.pid);
     fillInfoLocked(n.get(), info);
     h = new OpenFile{n, who};
+    if (who.writesData && !n->isDir) {
+        h->writer = true;
+        n->writers++;
+    }
     return Status::Ok;
 }
 
@@ -766,6 +810,8 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
         // Files are created locally and uploaded after the last handle closes.
         n->dirty = true;
         n->gen = 1;
+        n->streamable = backend_->streamPartSize() > 0 && streamableName(name);
+        n->writers = who.writesData ? 1 : 0;
     }
 
     {
@@ -796,6 +842,7 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
         }
     }
     h = new OpenFile{n, who};
+    h->writer = n->writers > 0;
     return Status::Ok;
 }
 
@@ -1011,7 +1058,22 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
     if (opt_.readOnly) return Status::AccessDenied;
     NodePtr n = h->node;
     if (n->isDir) return Status::IsDirectory;
-    std::lock_guard<std::mutex> io(n->io);
+    std::shared_ptr<UploadStream> opening;
+    Status s;
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        s = writeLocked(n, off, len, buf, toEof, constrained, transferred, info, opening);
+    }
+    if (opening) openStream(n, opening);
+    // Streaming: hold the writer back while the upload lags, so that a copy
+    // into the drive (and its progress) moves at upload speed.
+    if (s == Status::Ok) awaitStreamWindow(n);
+    return s;
+}
+
+Status Vfs::writeLocked(const NodePtr& n, uint64_t off, size_t len, const char* buf, bool toEof,
+                        bool constrained, size_t& transferred, FileInfo& info,
+                        std::shared_ptr<UploadStream>& opening) {
     Status s = ensureFileOpen(n);
     if (s != Status::Ok) return s;
     uint64_t size;
@@ -1058,6 +1120,7 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
     n->mtime = nowFileTime();
     n->dirty = true;
     modifiedLocked(n);
+    noteStreamWriteLocked(n, off, len, opening);
     fillInfoLocked(n.get(), info);
     return Status::Ok;
 }
@@ -1082,9 +1145,12 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     if (newSize < n->hydrateLimit) n->hydrateLimit = newSize;
     truncateRanges(n->copyDone, newSize);  // re-extending adds zeros, not copied bytes
     truncateRanges(n->copyPending, newSize);
+    truncateRanges(n->filled, newSize);
     n->valid.resize(blocksFor(newSize), false);
 
     std::lock_guard<std::mutex> g(mu_);
+    if (n->stream && newSize < n->stream->queued) breakStreamLocked(n.get());  // cut what went up
+    n->streamFill = (std::min)(n->streamFill, newSize);
     if (newSize < n->size) n->alloc = 0;  // shrinking also gives up preallocation
     n->size = newSize;
     n->mtime = nowFileTime();
@@ -1110,10 +1176,14 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     n->hydrateLimit = 0;  // the old remote content is irrelevant from now on
     n->copyDone.clear();
     n->copyPending.clear();
+    n->filled.clear();
     {
         std::lock_guard<std::mutex> g(mu_);
         n->copyFrom = h->who.pid && h->who.writesData ? readersOfLocked(h->who.pid)
                                                       : std::vector<CopyCandidate>{};
+        breakStreamLocked(n.get());  // a new content starts
+        n->streamable = backend_->streamPartSize() > 0 && streamableName(n->name);
+        n->streamFill = 0;
     }
     cachedBytes_ -= n->cachedBytes.exchange(0);
 
@@ -1229,6 +1299,223 @@ void Vfs::maybeEvict() {
         }
     }
     for (auto& v : victims) dropCache(v);
+}
+
+// ------------------------------------------------- streaming uploads ----
+//
+// Copying a file into the drive used to finish at local disk speed, then the
+// upload ran in the background (SJTU-Geek/J-AIDE#84). Now a new or truncated
+// file goes up while it is written: once its first part is written in order,
+// a stream is opened and every complete part handed to the backend; a write
+// waits while streamWindowParts parts are still on their way. Writes reach us
+// synchronously (no cache manager: FileInfoTimeout is not infinite), so the
+// copy and its progress move at upload speed. Closing the last writer finishes
+// the stream and waits for it, so the copy ends when the cloud has the file.
+// Cancelling a copy deletes the target, which drops the stream. Anything
+// unusual (writing again over what was sent, holes, rename, failure) breaks
+// the stream off; the file is then uploaded whole after close, as before.
+
+void Vfs::noteStreamWriteLocked(const NodePtr& n, uint64_t off, uint64_t len,
+                                std::shared_ptr<UploadStream>& opening) {
+    uint64_t part = backend_->streamPartSize();
+    if (!n->streamable || !part || n->deleted) return;
+    auto st = n->stream;
+    if (st && off < st->queued) {  // changes what went up already
+        breakStreamLocked(n.get());
+        return;
+    }
+    addRange(n->filled, off, off + len);
+    if (n->filled.size() > 4096) {  // scattered writes: not a file being written out
+        breakStreamLocked(n.get());
+        return;
+    }
+    n->streamFill = n->filled.begin()->first == 0 ? n->filled.begin()->second : 0;
+    if (st) return pumpStreamLocked(n);
+    // Not while it may still turn out to be a copy within the drive (#85),
+    // and not for more files at once than the backend can usefully take.
+    if (n->streamFill < part || !n->copyFrom.empty() || activeStreams_ >= opt_.maxStreams) return;
+    n->stream = opening = std::make_shared<UploadStream>();
+    activeStreams_++;
+}
+
+void Vfs::openStream(const NodePtr& n, const std::shared_ptr<UploadStream>& st) {
+    std::string path, file;
+    uint64_t sizeHint;
+    UploadCondition cond;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (n->stream != st || st->failed) return;
+        path = pathOfLocked(n.get());
+        file = dataPath(n->cacheId);
+        sizeHint = n->size;  // copiers set the final size first
+        if (n->onRemote) cond.expectedVersion = n->version;
+        else cond.expectAbsent = true;
+    }
+    std::string id;
+    Status s = backend_->streamOpen(path, file, sizeHint, cond, id);
+    std::string orphan;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (s != Status::Ok) {
+            if (n->stream == st) breakStreamLocked(n.get());
+            else if (!st->failed) {
+                st->failed = true;
+                retireStreamLocked(*st);
+            }
+        } else if (st->failed || n->stream != st) {
+            orphan = id;  // broken off while it was being opened
+        } else {
+            st->id = id;
+            pumpStreamLocked(n);
+        }
+    }
+    if (!orphan.empty()) backend_->streamAbort(orphan);
+    streamCv_.notify_all();
+}
+
+void Vfs::pumpStreamLocked(const NodePtr& n) {
+    auto st = n->stream;
+    uint64_t part = backend_->streamPartSize();
+    if (!st || st->failed || st->id.empty() || !part) return;
+    bool any = false;
+    while (st->queued + part <= n->streamFill) {
+        streamQueue_.push_back({n, st, ++st->parts, st->queued, part, {}});
+        st->queued += part;
+        st->inFlight += part;
+        any = true;
+    }
+    if (any) streamWorkCv_.notify_all();
+}
+
+void Vfs::retireStreamLocked(UploadStream& st) {
+    if (!st.counted) return;
+    st.counted = false;
+    activeStreams_--;
+}
+
+void Vfs::breakStreamLocked(Node* n) {
+    auto st = n->stream;
+    n->stream = nullptr;
+    n->streamable = false;  // this content goes up whole, after close
+    if (!st || st->failed) return;
+    st->failed = true;
+    retireStreamLocked(*st);
+    if (!st->id.empty()) {
+        streamQueue_.push_back({nullptr, nullptr, 0, 0, 0, st->id});
+        streamWorkCv_.notify_all();
+    }
+    streamCv_.notify_all();
+}
+
+void Vfs::awaitStreamWindow(const NodePtr& n) {
+    uint64_t part = backend_->streamPartSize();
+    if (!part) return;
+    std::unique_lock<std::mutex> lk(mu_);
+    auto st = n->stream;
+    if (!st) return;
+    uint64_t window = part * static_cast<uint64_t>(std::max(1, opt_.streamWindowParts));
+    streamCv_.wait(lk, [&] {
+        return stopping_ || st->failed || n->stream != st || st->inFlight <= window;
+    });
+}
+
+Status Vfs::finishStream(const NodePtr& n, uint64_t gen, uint64_t size, RemoteEntry& out) {
+    uint64_t part = backend_->streamPartSize();
+    std::shared_ptr<UploadStream> st;
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        std::lock_guard<std::mutex> g(mu_);
+        st = n->stream;
+        if (!st) return Status::Unknown;  // nothing streamed
+        if (st->failed || st->id.empty() || n->gen != gen || n->deleted || size < st->queued ||
+            n->streamFill < size) {
+            breakStreamLocked(n.get());  // holes, or not opened: upload it whole
+            return Status::Cancelled;
+        }
+        while (st->queued < size) {  // the rest, the last part shorter
+            uint64_t len = (std::min)(part, size - st->queued);
+            streamQueue_.push_back({n, st, ++st->parts, st->queued, len, {}});
+            st->queued += len;
+            st->inFlight += len;
+        }
+        streamWorkCv_.notify_all();
+    }
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        streamCv_.wait(lk, [&] {
+            return stopping_ || st->failed || n->cancelUpload || st->inFlight == 0;
+        });
+        if (st->failed || stopping_ || n->cancelUpload || n->gen != gen || n->deleted) {
+            if (n->stream == st) breakStreamLocked(n.get());
+            return Status::Cancelled;
+        }
+    }
+    Status s = backend_->streamFinish(st->id, size, out);
+    std::lock_guard<std::mutex> g(mu_);
+    if (s != Status::Ok) {
+        if (n->stream == st) breakStreamLocked(n.get());  // and drop what the host still has
+        return s;
+    }
+    if (n->stream == st) n->stream = nullptr;
+    n->streamable = false;
+    st->failed = true;  // over
+    retireStreamLocked(*st);
+    return Status::Ok;
+}
+
+// The last writer closed a file that is streaming: finish now, and keep the
+// closing thread (the copier's CloseHandle) until the cloud has the file.
+void Vfs::finishOnClose(const NodePtr& n) {
+    std::unique_lock<std::mutex> lk(mu_);
+    if (!n->stream || n->stream->failed || n->deleted || !n->dirty) return;
+    n->finishNow = true;
+    scheduleLocked(n, 0);
+    workCv_.notify_all();
+    uint64_t gen = n->gen;
+    int failures = n->failures;
+    uploadCv_.wait_for(lk, std::chrono::milliseconds(opt_.streamFinishWaitMs), [&] {
+        return stopping_ || n->deleted || !n->dirty || n->gen != gen || n->failures != failures;
+    });
+}
+
+void Vfs::releaseWriter(OpenFile* h, bool& last) {
+    last = false;
+    if (!h->writer) return;
+    std::lock_guard<std::mutex> g(mu_);
+    h->writer = false;
+    last = --h->node->writers == 0;
+}
+
+void Vfs::streamLoop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+        streamWorkCv_.wait(lk, [&] { return stopping_ || !streamQueue_.empty(); });
+        if (stopping_) return;
+        StreamTask t = std::move(streamQueue_.front());
+        streamQueue_.pop_front();
+        if (!t.abortId.empty()) {
+            lk.unlock();
+            backend_->streamAbort(t.abortId);
+            lk.lock();
+            continue;
+        }
+        auto st = t.stream;
+        if (!st->failed) {
+            std::string id = st->id;
+            lk.unlock();
+            Status s = backend_->streamPart(id, t.part, t.off, t.len);
+            lk.lock();
+            if (s != Status::Ok && !st->failed) {
+                if (t.node->stream == st) breakStreamLocked(t.node.get());
+                else {
+                    st->failed = true;
+                    retireStreamLocked(*st);
+                }
+            }
+        }
+        st->inFlight -= t.len;
+        streamCv_.notify_all();
+    }
 }
 
 // ---------------------------------------------------- copy recognition ----
@@ -1595,6 +1882,7 @@ bool Vfs::scheduleLocked(const NodePtr& n, int delayMs) {
 void Vfs::cancelUploadAndWait(std::unique_lock<std::mutex>& lk, const NodePtr& n) {
     if (!n->uploading) return;
     n->cancelUpload = true;
+    streamCv_.notify_all();
     uploadCv_.wait(lk, [&] { return !n->uploading; });
 }
 
@@ -1625,7 +1913,7 @@ void Vfs::workerLoop(bool recover) {
                 continue;
             }
             auto due = n->uploadDue;
-            if (n->opens > 0 && !unmounted_)
+            if (n->opens > 0 && !unmounted_ && !n->finishNow)
                 due = std::max(due, n->lastMod + std::chrono::milliseconds(opt_.openIdleMs));
             if (!n->uploading && due <= now) {
                 pick = n;
@@ -1691,9 +1979,18 @@ void Vfs::runUpload(const NodePtr& n) {
     RemoteEntry out;
 
     // Written as an exact copy of another cloud file: let the cloud copy it.
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        n->finishNow = false;
+    }
     std::string copySrc, copyVer;
-    bool copied = false;
-    if (copySource(n, startGen, size, copySrc, copyVer)) {
+    bool copied = false, streamed = false;
+    // Went up while it was written: send the rest and make it the file.
+    // Otherwise (holes, rewritten, broken off) the whole file is uploaded.
+    if (finishStream(n, startGen, size, out) == Status::Ok) {
+        streamed = true;
+        emit("streamed", path);
+    } else if (copySource(n, startGen, size, copySrc, copyVer)) {
         Status cs = backend_->copyFile(copySrc, copyVer, path, cond, out);
         copied = cs == Status::Ok;
         if (copied) emit("copied", path, copySrc);
@@ -1708,7 +2005,7 @@ void Vfs::runUpload(const NodePtr& n) {
         return n->gen == startGen && !n->deleted && !n->cancelUpload;
     };
     auto cancelled = [&] { return !unchanged(); };
-    if (backend_->uploadsFromFile() && !copied && s == Status::Ok) {
+    if (backend_->uploadsFromFile() && !copied && !streamed && s == Status::Ok) {
         std::lock_guard<std::mutex> io(n->io);
         if (!unchanged()) s = Status::Cancelled;
         if (s == Status::Ok) s = ensureFileOpen(n);
@@ -1738,7 +2035,7 @@ void Vfs::runUpload(const NodePtr& n) {
     };
 
     bool attempted = s == Status::Ok;  // false: the data could not even be gathered
-    if (attempted && !copied) s = doUpload(path, cond, reuse, out);
+    if (attempted && !copied && !streamed) s = doUpload(path, cond, reuse, out);
     std::string conflictPath;
     if (s == Status::Conflict) {
         // Someone changed the remote file since we based our edit on it. Never
@@ -1881,7 +2178,12 @@ Status Vfs::canDelete(OpenFile* h) {
 }
 
 void Vfs::cleanup(OpenFile* h, bool deleteFile) {
-    if (!deleteFile) return;
+    bool lastWriter = false;
+    releaseWriter(h, lastWriter);
+    if (!deleteFile) {
+        if (lastWriter) finishOnClose(h->node);
+        return;
+    }
     NodePtr n = h->node;
     if (n->isDir) {
         // FILE_DELETE_ON_CLOSE reaches us without a CanDelete check. Like NTFS,
@@ -1928,6 +2230,8 @@ void Vfs::cleanup(OpenFile* h, bool deleteFile) {
 
 void Vfs::close(OpenFile* h) {
     NodePtr n = h->node;
+    bool lastWriter;
+    releaseWriter(h, lastWriter);  // Cleanup is only posted for handles that changed something
     delete h;
     bool dirty, deleted;
     {
@@ -1999,7 +2303,10 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
     {
         std::vector<NodePtr> sub;
         collectSubtree(src, sub);
-        for (auto& x : sub) cancelUploadAndWait(lk, x);
+        for (auto& x : sub) {
+            cancelUploadAndWait(lk, x);
+            breakStreamLocked(x.get());  // its stream would end up under the old name
+        }
     }
     if (src->deleted || dparent->deleted) return Status::NotFound;
 

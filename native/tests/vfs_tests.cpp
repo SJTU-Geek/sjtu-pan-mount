@@ -969,6 +969,143 @@ static void testProgressiveListing() {
     f.vfs->setChangeListener(nullptr);
 }
 
+// Issue #84: a file copied into the drive goes up while it is written. The
+// writer is held to upload speed, and closing it returns once the cloud has
+// the file; cancelling (deleting the half-written target) drops the upload.
+static void testStreamingUpload() {
+    auto be = std::make_shared<MemBackend>();
+    be->streamPartBytes = MB;
+    Fixture f(30, "", be);
+    const Opener copier{77, false, true};
+    // Like a copier: create, set the final size, write in chunks, close.
+    struct Out {
+        uint64_t presize = 0;
+        size_t chunk = 256 * 1024;
+        size_t stopAt = SIZE_MAX;
+        std::function<void(OpenFile*, size_t)> after = nullptr;  // after each chunk
+        bool cancel = false;
+    };
+    auto writeOut = [&](const std::string& path, const std::string& data, const Out& o) {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        CHECK_ST(f.vfs->create(path, false, h, fi, 0, 0, copier), Status::Ok);
+        if (o.presize) CHECK_ST(f.vfs->setSize(h, o.presize, fi), Status::Ok);
+        size_t n = 0;
+        for (size_t off = 0; off < data.size() && off < o.stopAt; off += o.chunk) {
+            size_t len = std::min(o.chunk, data.size() - off);
+            CHECK_ST(f.vfs->write(h, off, len, data.data() + off, false, false, n, fi), Status::Ok);
+            if (o.after) o.after(h, off + len);
+        }
+        if (o.cancel) CHECK_ST(f.vfs->canDelete(h), Status::Ok);
+        f.vfs->cleanup(h, o.cancel);
+        f.vfs->close(h);
+    };
+    auto drained = [&] {
+        for (int i = 0; i < 300 && be->openStreams() > 0; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        return be->openStreams() == 0;
+    };
+
+    // Streams while written, held back to the upload, done when closed.
+    const std::string data = pattern(10 * MB + 123, 21);
+    be->streamPartDelayMs = 40;
+    int partsBeforeClose = 0;
+    writeOut("/copy.bin", data, Out{.presize = data.size(), .after = [&](OpenFile*, size_t done) {
+                                        if (done + 256 * 1024 >= data.size()) partsBeforeClose = be->streamParts;
+                                    }});
+    CHECK(partsBeforeClose >= 4);  // went up during the copy
+    CHECK(be->maxStreamPartsActive.load() <= 5);  // at most 4 queued plus the one just added
+    CHECK(f.remote("/copy.bin") == data);  // right after close, without waiting
+    CHECK(f.vfs->pendingUploads() == 0);
+    CHECK(be->streamOpens == 1 && be->streamFinishes == 1 && be->streamAborts == 0);
+    CHECK(f.sawEvent("streamed") && f.sawEvent("uploadDone"));
+    CHECK(f.readAll("/copy.bin") == data);
+    be->streamPartDelayMs = 0;
+
+    // Cancelled half way: the target is deleted, the upload dropped.
+    writeOut("/cancel.bin", pattern(8 * MB, 22), Out{.presize = 8 * MB, .stopAt = 5 * MB, .cancel = true});
+    CHECK(drained());
+    CHECK(be->streamAborts == 1 && be->streamFinishes == 1);
+    CHECK(f.remote("/cancel.bin") == "<missing>");
+    CHECK(f.idle());
+    CHECK(f.remote("/cancel.bin") == "<missing>");
+
+    // Written again over what went up: uploaded whole after close.
+    std::string again = pattern(4 * MB, 23);
+    writeOut("/again.bin", again, Out{.after = [&](OpenFile* h, size_t done) {
+                                          if (done != 3 * MB) return;
+                                          size_t n = 0;
+                                          FileInfo fi;
+                                          again.replace(10, 5, "AGAIN");
+                                          f.vfs->write(h, 10, 5, "AGAIN", false, false, n, fi);
+                                      }});
+    CHECK(f.idle());
+    CHECK(f.remote("/again.bin") == again);
+    CHECK(be->streamFinishes == 1 && drained());
+
+    // Small, or a safe save's temporary file: not streamed. Holes (a part
+    // never written): uploaded whole.
+    int opens = be->streamOpens;
+    writeOut("/small.bin", pattern(MB / 2, 24), Out{});
+    writeOut("/~WRL0001.tmp", pattern(3 * MB, 30), Out{});
+    writeOut("/report.docx.TMP", pattern(3 * MB, 31), Out{});
+    CHECK(be->streamOpens == opens);
+    std::string holes = pattern(6 * MB, 25);
+    {
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        size_t n = 0;
+        CHECK_ST(f.vfs->create("/holes.bin", false, h, fi, 0, 0, copier), Status::Ok);
+        CHECK_ST(f.vfs->setSize(h, 6 * MB, fi), Status::Ok);
+        CHECK_ST(f.vfs->write(h, 0, 2 * MB, holes.data(), false, false, n, fi), Status::Ok);
+        CHECK_ST(f.vfs->write(h, 4 * MB, 2 * MB, holes.data() + 4 * MB, false, false, n, fi), Status::Ok);
+        f.vfs->cleanup(h, false);
+        f.vfs->close(h);
+        std::fill(holes.begin() + 2 * MB, holes.begin() + 4 * MB, '\0');
+    }
+    CHECK(f.idle());
+    CHECK(f.remote("/small.bin") == pattern(MB / 2, 24));
+    CHECK(f.remote("/holes.bin") == holes);
+    CHECK(be->streamFinishes == 1 && drained());
+
+    // Renamed before it was closed (save to a temporary name, then rename):
+    // nothing under the temporary name, the file under the final one.
+    {
+        std::string d = pattern(3 * MB, 26);
+        OpenFile* h = nullptr;
+        FileInfo fi;
+        size_t n = 0;
+        CHECK_ST(f.vfs->create("/save.tmp", false, h, fi, 0, 0, copier), Status::Ok);
+        CHECK_ST(f.vfs->write(h, 0, d.size(), d.data(), false, false, n, fi), Status::Ok);
+        CHECK_ST(f.vfs->rename(h, "/saved.bin", false), Status::Ok);
+        f.vfs->cleanup(h, false);
+        f.vfs->close(h);
+        CHECK(f.idle());
+        CHECK(f.remote("/saved.bin") == d && f.remote("/save.tmp") == "<missing>");
+        CHECK(be->streamFinishes == 1 && drained());
+    }
+
+    // The host cannot stream, or a part fails: uploaded whole after close.
+    be->failNext("streamOpen", Status::Unknown);
+    writeOut("/noopen.bin", pattern(3 * MB, 27), Out{});
+    be->failNext("streamPart", Status::Network);
+    writeOut("/nopart.bin", pattern(3 * MB, 28), Out{});
+    CHECK(f.idle());
+    CHECK(f.remote("/noopen.bin") == pattern(3 * MB, 27));
+    CHECK(f.remote("/nopart.bin") == pattern(3 * MB, 28));
+    CHECK(be->streamFinishes == 1 && drained());
+
+    // Someone else created the name meanwhile: theirs stays, ours is kept as a conflict copy.
+    writeOut("/taken.bin", pattern(3 * MB, 29), Out{.after = [&](OpenFile*, size_t done) {
+                                                     if (done == 2 * MB) be->put("/taken.bin", "theirs");
+                                                 }});
+    CHECK(f.idle());
+    CHECK(f.remote("/taken.bin") == "theirs");
+    CHECK(f.sawEvent("conflict"));
+    CHECK(drained());
+    CHECK(f.journalLeft() == 0);
+}
+
 // Issue #86: transfers leave nothing behind. An uploaded file's local copy
 // goes right away (or when it is closed), read data once it was unused for
 // cacheIdleMs, and everything clean when the drive is unmounted.
@@ -1476,6 +1613,7 @@ int main() {
         {"partialEditConflict", testPartialEditConflict},
         {"copyRecognition", testCopyRecognition},
         {"progressiveListing", testProgressiveListing},
+        {"streamingUpload", testStreamingUpload},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},

@@ -47,9 +47,22 @@ panfs  →  播放器：从缓存文件返回数据
 
 ```
 资源管理器写 J:\b.mp4  →  WinFsp  →  panfs：写进缓存文件（这就是本地那一份，没有另外的复制）
-文件关闭 2 秒后  panfs  →  J-AIDE：remote/upload（路径、大小、缓存文件路径）
-J-AIDE  读缓存文件，按 4 MB 分块并行上传到云盘；正式确认前问 panfs「期间文件改过吗」（upload/commit）
+按顺序写满第一个 4 MB 分块后  panfs  →  J-AIDE：remote/streamOpen（路径、缓存文件路径），开始分块上传
+此后每写满一块  panfs  →  J-AIDE：remote/streamPart（块号、偏移、长度），J-AIDE 从缓存文件读这一块上传
+上传落后超过 4 块（16 MB）时，panfs 让写入等着：复制的速度和进度就是上传的速度和进度
+资源管理器关闭文件  →  panfs：发出最后一块和 remote/streamFinish，云端确认后才让关闭返回
 ```
+
+所以复制对话框走完时文件已经在云端；点「取消」时复制程序会删掉写了一半的目标文件，panfs 随即
+`remote/streamAbort`，云端什么也不留。实测 100 MB（CopyFileEx，也就是 `Copy-Item` 和资源管理器用的复制函数）：
+复制用 1.9 秒，进度随上传均匀前进，返回时云端已是完整的文件；在 40 MB 处取消，本地和云端都没有残留。
+以前复制 0.18 秒就「完成」，云端要到 5.7 秒后才有。
+
+不走边写边传、仍在关闭 2 秒后整个上传的：小于 4 MB 的文件（复制一批小文件时并行上传更快，对话框会先于上传结束）、
+盘内复制（见下）、修改已有文件、临时文件（`~` 开头或 `.tmp` 结尾：安全保存先写临时文件再改名覆盖原文件，
+边写边传会让临时名先出现在云端、改名覆盖时也少了版本检查）、写入顺序被打乱或改写已上传部分的、写到一半被改名的，
+以及同时已有 4 个文件在边写边传时的其他文件。这时由 J-AIDE 读缓存文件按 4 MB 分块并行上传（`remote/upload`），正式确认前问 panfs
+「期间文件改过吗」（`upload/commit`）。
 
 上传的是 J-AIDE，panfs 不上传。J-AIDE 自己的「云盘」页面里点上传，是从用户选的本地文件直接上传，不经过 panfs。
 
@@ -100,7 +113,7 @@ J-AIDE 调云盘自己的复制接口（`remote/copy`）。认定的条件：
 | 操作 | 行为 |
 |---|---|
 | 部分读取 | 只下载涉及的块；顺序读会预读；读到一半发现云端内容已变，返回错误而不是混合两个版本 |
-| 新建文件 | 只建在本地，关闭后上传（不会先传一个 0 字节文件） |
+| 新建文件 | 只建在本地，关闭后上传（不会先传一个 0 字节文件）；大于 4 MB 且按顺序写的边写边传，写入跟着上传的速度走，关闭时等上传完成（见「数据怎么流动」） |
 | 新建文件夹 | 同步在云端创建，重名返回「已存在」 |
 | 大文件夹 | 先显示第一页（200 项），其余页在后台并行获取（同时 4 页），陆续通知 Windows，打开着的资源管理器窗口随之更新（变化很多时 Windows 合并成「重新读取文件夹」）。还没取到的名字不当作不存在：按名字打开、新建、改名会等列表取完 |
 | 覆盖 / 截断 | 本地截断并标脏，不下载旧内容 |
@@ -234,7 +247,7 @@ panfs 以共享读写方式打开缓存文件，并保证交接期间不改动�
 
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
-| `initialize` | `protocolVersion`（必填）、`clientInfo`、`capabilities.uploadReuse.partSize`（宿主能复用没改动的上传分块时给出分块大小，须是 1 MiB 的整数倍） | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend`（`host` / `memory`）、`capabilities.uploadReuse` | 必须是第一条请求；之前的其他请求返回 `-32002` |
+| `initialize` | `protocolVersion`（必填）、`clientInfo`、`capabilities.uploadReuse.partSize`（宿主能复用没改动的上传分块时给出分块大小，须是 1 MiB 的整数倍）、`capabilities.uploadStream.partSize`（宿主能边写边传时给出分块大小，同样要求） | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend`（`host` / `memory`）、`capabilities.uploadReuse`、`capabilities.uploadStream` | 必须是第一条请求；之前的其他请求返回 `-32002` |
 | `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly`、`network`（挂载为网络磁盘，UNC 名 `\\sjtu-pan\pan`） | `mountPoint` | 同一时间只能挂载一个 |
 | `status` | — | `mounted`、`mountPoint`、`pendingUploads` | |
 | `refresh` | — | `{}` | 丢弃目录缓存，并立即重试正在退避的失败上传（例如用户刚重新登录） |
@@ -256,6 +269,10 @@ panfs 以共享读写方式打开缓存文件，并保证交接期间不改动�
 | `remote/read` | `path`、`version`、`offset`、`length`、`file` | `bytes`：写进 `file` 的字节数；少于 `length` 视为云端文件已变 |
 | `remote/upload` | `path`、`size`、`file`、`uploadId`，`ifAbsent`（云端已存在则视为冲突）或 `ifVersion`（云端版本必须是它）；`reuse`：`[offset, length]` 列表，这些区间与云端 `ifVersion` 那一版完全相同、缓存文件里可能没有，宿主应在服务端复制或自行从云端读取（只在声明了 `uploadReuse` 时出现，区间按分块对齐） | 新对象的条目（同 `entries` 元素） |
 | `remote/copy` | `from`、`fromVersion`、`to`，`ifAbsent` 或 `ifVersion`（同 `remote/upload`，针对 `to`） | 目标的条目。云端复制文件：`from` 必须仍是 `fromVersion`，否则 `Conflict`；`to` 已经是 `from` 的这一版时视为成功（上次复制的回复丢失）。宿主不支持时回复 `-32601`，panfs 改为上传 |
+| `remote/streamOpen` | `path`、`file`（缓存文件）、`sizeHint`（预计大小，文件还可能变大），`ifAbsent` 或 `ifVersion` | `streamId`。开始边写边传（只在声明了 `uploadStream` 时出现） |
+| `remote/streamPart` | `streamId`、`part`（从 1 开始）、`offset`、`length` | `{}`：已上传。宿主从 `file` 读这一段；除最后一块外都是 `partSize` 字节；可并发到达 |
+| `remote/streamFinish` | `streamId`、`size` | 新对象的条目：已传的块组成 `size` 字节的文件（按 open 时的条件） |
+| `remote/streamAbort` | `streamId` | `{}`：放弃，丢掉已传的块（复制被取消、被改名、写入乱序等；之后改为整个上传） |
 | `remote/mkdir` | `path` | 新文件夹的条目 |
 | `remote/remove` | `path`、`isDir` | `{}`；进回收站 |
 | `remote/move` | `from`、`to`、`isDir`、`overwrite` | `{}`；包括仅大小写不同的改名 |
@@ -318,6 +335,7 @@ panfs 不接触任何凭据。
 | 上传 40 个 16 KB 文件 | 165 ms/个 | 21 ms/个 | 22 ms/个 | 6 个文件并行上传；直接使用启动分块上传时返回的上传地址，每个文件少一次请求 |
 | 冷缓存顺序读 64 MB | 49 MB/s | 64~66 MB/s | 48~54 MB/s | 连续读取时预读窗口按 2、4、8、16 MB 翻倍；宿主把大的范围拆成 4 MiB 并行下载 |
 | 冷缓存随机读 4 KB | 20 ms | 20 ms | 中位数 27 ms | 只取所在的 1 MB 块；宿主复用到存储服务器的连接 |
+| 拷进 100 MB 文件（CopyFileEx） | — | 复制 0.18 s「完成」，5.7 s 后才在云端 | 复制 1.9 s，返回时已在云端 | 边写边传，复制跟着上传走；省掉关闭后 2 秒的等待 |
 | 列出有 1000 个文件的文件夹 | — | 约 0.5 s 后一次显示全部 | 0.19 s 显示前 200 项，0.35 s 全部 | 第一页先返回，其余 4 页并行取（以前逐页串行，文件越多差得越多） |
 
 数字受网络波动影响较大（同一测试前后两次可差 30%）。宿主侧要注意：
@@ -339,6 +357,7 @@ panfs 不接触任何凭据。
 | 真实云盘 | 以 J-AIDE 的 `pan-cloud-api.ts` 作宿主：冒烟测试 | 37/37 |
 | 真实云盘 | 同上，上传路径：每步等上传完成后绕过挂载盘直接调接口校验。覆盖中文名、空文件、9 MB 分块上传、局部修改后重传、改名 / 仅大小写改名 / 移动 / 文件夹改名、安全保存、云端被删时生成冲突副本、凭据失效期间照常新建文件且重新登录后立即补传、Office 锁文件不上传、开着的文件空闲后上传、删除，以及结束时本地日志为空 | 28/28 |
 | 真实云盘 | 局部修改大文件：40 MB 文件中间改 10 字节，只下载 4 MB，服务端复制 9 块、上传 1 块；强制关闭服务端复制时改为中转 9 块；两种情况云端内容都与预期的 SHA-256 一致 | 通过 |
+| 真实云盘 | 边写边传：用 CopyFileEx 拷进 100 MB 文件，1.9 s 返回，进度随上传前进，返回时云端内容的 SHA-256 与源文件一致，没有整文件上传；在 40 MB 处取消，本地和云端都没有残留、上传任务已取消 | 通过 |
 | 真实云盘 | 大文件夹：冷缓存列出 1000 个文件的文件夹，0.19 s 返回前 200 项，0.35 s 全部可见；按名字找最后一个文件成功 | 通过 |
 | 真实云盘 | 盘内复制：冷缓存的 40 MB 文件分别用 `Copy-Item`（CopyFileEx）和资源管理器的复制引擎（Shell `CopyHere`）复制，各一次云端复制请求（约 0.1 秒）、没有上传，云端内容与源文件的 SHA-256 一致 | 通过 |
 

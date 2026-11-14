@@ -106,6 +106,30 @@ public:
         return Status::Unknown;
     }
 
+    // Streaming upload: the file goes up part by part while it is still being
+    // written, so a copy into the drive moves at upload speed and finishes
+    // when the cloud has the file. Parts are streamPartSize() bytes (the last
+    // one may be shorter), numbered from 1, read by the backend from `file`
+    // (the cache file). 0: not supported.
+    virtual uint64_t streamPartSize() const { return 0; }
+    // `sizeHint`: the expected size (the file may still grow).
+    virtual Status streamOpen(const std::string& path, const std::string& file, uint64_t sizeHint,
+                              const UploadCondition& cond, std::string& streamId) {
+        (void)path, (void)file, (void)sizeHint, (void)cond, (void)streamId;
+        return Status::Unknown;
+    }
+    virtual Status streamPart(const std::string& streamId, int part, uint64_t off, uint64_t len) {
+        (void)streamId, (void)part, (void)off, (void)len;
+        return Status::Unknown;
+    }
+    // Makes the parts sent the file, `size` bytes, honouring the open's condition.
+    virtual Status streamFinish(const std::string& streamId, uint64_t size, RemoteEntry& out) {
+        (void)streamId, (void)size, (void)out;
+        return Status::Unknown;
+    }
+    // Drops the stream and what was sent (best effort).
+    virtual void streamAbort(const std::string& streamId) { (void)streamId; }
+
     // Fails with Status::Exists when the name is taken.
     virtual Status mkdir(const std::string& path, RemoteEntry& out) = 0;
 

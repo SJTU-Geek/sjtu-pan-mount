@@ -21,6 +21,7 @@ public:
     void attach();
     // The host can reuse unchanged parts of this size (initialize capability).
     void setReusePartSize(uint64_t bytes) { reusePartSize_ = bytes; }
+    void setStreamPartSize(uint64_t bytes) { streamPartSize_ = bytes; }
 
     int metaTimeoutMs = 60000;
     int readTimeoutMs = 120000;
@@ -36,6 +37,12 @@ public:
                   const UploadCondition& cond, RemoteEntry& out) override;  // unsupported
     bool uploadsFromFile() const override { return true; }
     uint64_t reusePartSize() const override { return reusePartSize_; }
+    uint64_t streamPartSize() const override { return streamPartSize_; }
+    Status streamOpen(const std::string& path, const std::string& file, uint64_t sizeHint,
+                      const UploadCondition& cond, std::string& streamId) override;
+    Status streamPart(const std::string& streamId, int part, uint64_t off, uint64_t len) override;
+    Status streamFinish(const std::string& streamId, uint64_t size, RemoteEntry& out) override;
+    void streamAbort(const std::string& streamId) override;
     Status uploadFile(const std::string& path, uint64_t size, const std::string& filePath,
                       const UploadCondition& cond, const std::function<bool()>& mayCommit,
                       const std::function<bool()>& cancelled, const Ranges& reuse,
@@ -60,6 +67,7 @@ private:
     std::map<std::string, std::function<bool()>> commits_;  // uploadId -> mayCommit
     std::atomic<uint64_t> nextUpload_{1};
     std::atomic<uint64_t> reusePartSize_{0};
+    std::atomic<uint64_t> streamPartSize_{0};
 };
 
 }  // namespace panfs
