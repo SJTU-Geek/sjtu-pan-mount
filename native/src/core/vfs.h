@@ -29,6 +29,8 @@ namespace panfs {
 struct VfsOptions {
     std::string cacheDir;                 // UTF-8 path; must be writable
     uint64_t cacheLimit = 4ull << 30;     // soft limit for clean cached data
+    int cacheIdleMs = 60000;              // drop clean cache of files unused this long (0 = keep)
+    bool keepUploaded = false;            // keep a file's local copy after uploading it
     int dirTtlMs = 10000;                 // directory listing freshness
     int uploadDelayMs = 2000;             // debounce after the last close
     int openIdleMs = 30000;               // upload a file that stays open once unmodified this long
@@ -184,6 +186,11 @@ private:
     std::set<NodePtr> pending_;
     std::list<std::weak_ptr<Node>> cached_;
     std::atomic<uint64_t> useTick_{0};  // recency for cache eviction
+    void touch(Node* n);
+    void janitorLoop();
+    void dropIdleCaches(bool all);
+    std::thread janitor_;
+    std::condition_variable janitorCv_;
     std::atomic<uint64_t> cachedBytes_{0};
     std::condition_variable workCv_;
     std::condition_variable uploadCv_;

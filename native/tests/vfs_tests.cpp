@@ -68,6 +68,8 @@ struct Fixture {
     int openIdleMs = 30000;
     int retryBaseMs = 20, retryMaxMs = 200;
     uint64_t cacheLimit = 4ull << 30;
+    int cacheIdleMs = 0;          // tests that need expiry set it
+    bool keepUploaded = true;     // most tests read back what they uploaded
 
     explicit Fixture(int uploadDelayMs = 30, const std::string& reuseDir = "",
                      std::shared_ptr<MemBackend> backend = nullptr, int openIdle = 30000) {
@@ -88,6 +90,8 @@ struct Fixture {
         o.retryBaseMs = retryBaseMs;
         o.retryMaxMs = retryMaxMs;
         o.cacheLimit = cacheLimit;
+        o.cacheIdleMs = cacheIdleMs;
+        o.keepUploaded = keepUploaded;
         // Tests refresh explicitly. As long as possible, so that "stale" markers
         // cannot pass for fresh on a machine that booted recently.
         o.dirTtlMs = std::numeric_limits<int>::max();
@@ -562,7 +566,9 @@ static int cacheFilesOf(const std::string& dir, uint64_t size) {
     int n = 0;
     std::error_code ec;
     for (auto& e : std::filesystem::directory_iterator(dir + "/data", ec))
-        if (e.path().extension() == ".bin" && e.file_size(ec) == size) n++;
+        // Ask the file itself: on NTFS the size cached in the directory entry
+        // lags behind while the file is open.
+        if (e.path().extension() == ".bin" && std::filesystem::file_size(e.path(), ec) == size) n++;
     return n;
 }
 
@@ -666,6 +672,53 @@ static void testPartialEditConflict() {
     CHECK(f.remote("/c.bin") == pattern(size, 7));  // theirs is untouched
     for (auto& p : f.be->paths()) CHECK(p.find("冲突副本") == std::string::npos);
     CHECK(f.vfs->pendingUploads() == 1);  // ours is kept
+}
+
+// Issue #86: transfers leave nothing behind. An uploaded file's local copy
+// goes right away (or when it is closed), read data once it was unused for
+// cacheIdleMs, and everything clean when the drive is unmounted.
+static void testCacheCleanup() {
+    Fixture f;
+    f.vfs.reset();
+    f.host.reset();
+    f.keepUploaded = false;
+    f.cacheIdleMs = 300;
+    f.openIdleMs = 100;  // a file left open uploads after 100 ms without writes
+    f.make(10);
+    const uint64_t A = 3 * MB + 1, B = 2 * MB + 2, C = 1 * MB + 3;
+    CHECK_ST(f.writeNew("/a.bin", pattern(A, 1)), Status::Ok);
+    CHECK(f.idle());
+    CHECK(cacheFilesOf(f.dir, A) == 0);  // uploaded and closed: dropped at once
+    CHECK(f.remote("/a.bin") == pattern(A, 1));
+
+    // Still open when its upload finishes (open-idle upload): dropped on close.
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->create("/b.bin", false, h, fi), Status::Ok);
+    std::string b = pattern(B, 2);
+    CHECK_ST(f.vfs->write(h, 0, b.size(), b.data(), false, false, n, fi), Status::Ok);
+    CHECK(f.idle());  // uploaded while still open
+    CHECK(f.remote("/b.bin") == b);
+    CHECK(cacheFilesOf(f.dir, B) == 1);
+    f.vfs->cleanup(h, false);
+    f.vfs->close(h);
+    CHECK(cacheFilesOf(f.dir, B) == 0);
+
+    // Read data: kept while in use, dropped once idle.
+    f.be->put("/c.bin", pattern(C, 3));
+    f.vfs->invalidateAll();
+    CHECK(f.readAll("/c.bin") == pattern(C, 3));
+    CHECK(cacheFilesOf(f.dir, C) == 1);
+    for (int i = 0; i < 100 && cacheFilesOf(f.dir, C) == 1; i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(cacheFilesOf(f.dir, C) == 0);
+    CHECK(f.readAll("/c.bin") == pattern(C, 3));  // fetched again when needed
+
+    // Unmounting leaves no clean cache behind.
+    CHECK(cacheFilesOf(f.dir, C) == 1);
+    f.vfs->stop();
+    CHECK(cacheFilesOf(f.dir, C) == 0);
 }
 
 static void testRemoteChangeAndErrors() {
@@ -1123,6 +1176,7 @@ int main() {
         {"uploadRetry", testUploadRetry},
         {"retryNow", testRetryNow},
         {"cacheLimit", testCacheLimit},
+        {"cacheCleanup", testCacheCleanup},
         {"partialEditReuse", testPartialEditReuse},
         {"partialEditConflict", testPartialEditConflict},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},

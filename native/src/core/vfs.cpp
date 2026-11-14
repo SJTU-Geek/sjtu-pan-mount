@@ -71,6 +71,8 @@ struct Node : std::enable_shared_from_this<Node> {
     uint32_t readAhead = 0;          // current read-ahead window in blocks
     std::atomic<uint64_t> cachedBytes{0};  // clean local data counted toward cacheLimit
     std::atomic<uint64_t> lastUse{0};      // Vfs::useTick_ at the last open / read / upload
+    std::atomic<int64_t> lastUseMs{0};     // ... and when (steady clock), for idle expiry
+    bool dropOnClose = false;              // uploaded while open: drop the local copy on close (mu_)
 };
 
 namespace {
@@ -211,6 +213,7 @@ Status Vfs::start() {
     int nWorkers = std::max(1, opt_.uploadWorkers);
     for (int i = 0; i < nWorkers; i++)
         workers_.emplace_back([this, i] { workerLoop(i == 0); });
+    if (opt_.cacheIdleMs > 0) janitor_ = std::thread([this] { janitorLoop(); });
     return Status::Ok;
 }
 
@@ -222,9 +225,12 @@ void Vfs::stop() {
         for (auto& n : pending_) n->cancelUpload = true;
     }
     workCv_.notify_all();
+    janitorCv_.notify_all();
     for (auto& w : workers_)
         if (w.joinable()) w.join();
     workers_.clear();
+    if (janitor_.joinable()) janitor_.join();
+    dropIdleCaches(true);  // nothing clean outlives the mount
     std::lock_guard<std::mutex> g(mu_);
     started_ = false;
 }
@@ -444,7 +450,7 @@ Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
     std::lock_guard<std::mutex> g(mu_);
     if (n->deleted) return Status::NotFound;
     n->opens++;
-    n->lastUse = ++useTick_;
+    touch(n.get());
     fillInfoLocked(n.get(), info);
     h = new OpenFile{n};
     return Status::Ok;
@@ -691,7 +697,7 @@ Status Vfs::fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1) {
 }
 
 Status Vfs::read(OpenFile* h, uint64_t off, size_t len, char* buf, size_t& transferred) {
-    h->node->lastUse = ++useTick_;
+    touch(h->node.get());
     transferred = 0;
     NodePtr n = h->node;
     if (n->isDir) return Status::IsDirectory;
@@ -939,6 +945,42 @@ void Vfs::maybeEvict() {
         }
     }
     for (auto& v : victims) dropCache(v);
+}
+
+void Vfs::touch(Node* n) {
+    n->lastUse = ++useTick_;
+    n->lastUseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       Clock::now().time_since_epoch()).count();
+}
+
+// Drops the local copies of idle, clean files: those unused for cacheIdleMs,
+// or every one of them (unmount). Open, dirty or uploading files are kept.
+void Vfs::dropIdleCaches(bool all) {
+    std::vector<NodePtr> idle;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        int64_t cutoff = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             Clock::now().time_since_epoch()).count() - opt_.cacheIdleMs;
+        for (auto& w : cached_) {
+            auto n = w.lock();
+            if (n && n->opens == 0 && !n->dirty && !n->uploading &&
+                (all || n->lastUseMs.load() <= cutoff))
+                idle.push_back(std::move(n));
+        }
+    }
+    for (auto& n : idle) dropCache(n);  // re-checks under its locks
+}
+
+void Vfs::janitorLoop() {
+    auto period = std::chrono::milliseconds(std::clamp(opt_.cacheIdleMs / 2, 50, 30000));
+    std::unique_lock<std::mutex> lk(mu_);
+    while (!stopping_) {
+        janitorCv_.wait_for(lk, period, [&] { return stopping_; });
+        if (stopping_) break;
+        lk.unlock();
+        dropIdleCaches(false);
+        lk.lock();
+    }
 }
 
 // ------------------------------------------------------------- journal ----
@@ -1329,7 +1371,7 @@ void Vfs::runUpload(const NodePtr& n) {
                     uint64_t prev = n->cachedBytes.exchange(localBytes);
                     cachedBytes_ += localBytes;
                     cachedBytes_ -= prev;
-                    n->lastUse = ++useTick_;
+                    touch(n.get());
                 }
                 if (!conflictPath.empty()) {
                     // Our data went to the copy; this node now mirrors the remote original.
@@ -1360,6 +1402,16 @@ void Vfs::runUpload(const NodePtr& n) {
                                     Clock::now() - began).count()));  // milliseconds
     } else if (s != Status::Cancelled) {
         emit("uploadFailed", path, statusName(s));
+    }
+    if (done && conflictPath.empty() && !opt_.keepUploaded) {
+        // The cloud has it now: no reason to keep a local copy around.
+        bool open;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            open = n->opens > 0;
+            if (open) n->dropOnClose = true;
+        }
+        if (!open) dropCache(n);
     }
     if (s == Status::Ok) maybeEvict();
     // Idle only once the journal and events of this upload are settled: with
@@ -1468,7 +1520,15 @@ void Vfs::close(OpenFile* h) {
         }
         if (announce) emit("uploadQueued", path);
     } else {
-        maybeEvict();
+        bool drop;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            drop = n->dropOnClose;
+            n->dropOnClose = false;
+            touch(n.get());
+        }
+        if (drop) dropCache(n);  // uploaded while it was open
+        else maybeEvict();
     }
 }
 

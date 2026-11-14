@@ -84,6 +84,8 @@ void usage() {
         "panfs.exe [options]   (controlled with JSON-RPC 2.0 over stdin/stdout)\n"
         "  --cache-dir <dir>      local cache (default: %LOCALAPPDATA%\\sjtu-pan-mount\\cache)\n"
         "  --cache-limit-mb <n>   soft limit for cached remote data (default 4096)\n"
+        "  --cache-idle-ms <n>    drop the local copy of files unused this long (default 60000)\n"
+        "  --keep-uploaded        keep a file's local copy after it was uploaded\n"
         "  --dir-ttl-ms <n>       directory listing freshness (default 10000)\n"
         "  --upload-delay-ms <n>  wait after the last close before uploading (default 2000)\n"
         "  --upload-workers <n>   files uploaded concurrently (default 6)\n"
@@ -372,6 +374,8 @@ int wmain(int argc, wchar_t** argv) {
         else if (a == L"--dir-ttl-ms") cfg.vfs.dirTtlMs = _wtoi(next().c_str());
         else if (a == L"--upload-delay-ms") cfg.vfs.uploadDelayMs = _wtoi(next().c_str());
         else if (a == L"--upload-workers") cfg.vfs.uploadWorkers = _wtoi(next().c_str());
+        else if (a == L"--cache-idle-ms") cfg.vfs.cacheIdleMs = _wtoi(next().c_str());
+        else if (a == L"--keep-uploaded") cfg.vfs.keepUploaded = true;
         else if (a == L"--recall-attr") cfg.host.recallAttribute = true;
         else if (a == L"--debug-log") cfg.host.debugLogPath = next();
         else if (a == L"--mem") cfg.mem = true;
