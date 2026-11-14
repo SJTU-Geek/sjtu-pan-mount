@@ -19,6 +19,8 @@ public:
     explicit HostBackend(rpc::Server& peer);
     // Registers the host -> panfs "upload/commit" method on the peer.
     void attach();
+    // The host can reuse unchanged parts of this size (initialize capability).
+    void setReusePartSize(uint64_t bytes) { reusePartSize_ = bytes; }
 
     int metaTimeoutMs = 60000;
     int readTimeoutMs = 120000;
@@ -31,9 +33,11 @@ public:
     Status upload(const std::string& path, uint64_t size, const Reader& reader,
                   const UploadCondition& cond, RemoteEntry& out) override;  // unsupported
     bool uploadsFromFile() const override { return true; }
+    uint64_t reusePartSize() const override { return reusePartSize_; }
     Status uploadFile(const std::string& path, uint64_t size, const std::string& filePath,
                       const UploadCondition& cond, const std::function<bool()>& mayCommit,
-                      const std::function<bool()>& cancelled, RemoteEntry& out) override;
+                      const std::function<bool()>& cancelled, const Ranges& reuse,
+                      RemoteEntry& out) override;
     Status mkdir(const std::string& path, RemoteEntry& out) override;
     Status remove(const std::string& path, bool isDir) override;
     Status move(const std::string& from, const std::string& to, bool isDir,
@@ -51,6 +55,7 @@ private:
     std::mutex mu_;
     std::map<std::string, std::function<bool()>> commits_;  // uploadId -> mayCommit
     std::atomic<uint64_t> nextUpload_{1};
+    std::atomic<uint64_t> reusePartSize_{0};
 };
 
 }  // namespace panfs

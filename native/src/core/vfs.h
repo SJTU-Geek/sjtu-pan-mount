@@ -156,6 +156,7 @@ private:
     bool needsFetch(const Node* n, uint64_t block) const;
     Status fetchBlocks(const NodePtr& n, uint64_t b0, uint64_t b1);
     void markValid(Node* n, uint64_t b0, uint64_t b1);
+    void markChanged(Node* n, uint64_t b0, uint64_t b1);
     void dropCache(const NodePtr& n);
 
     // Journal I/O of a node is serialised by its io mutex; see persist().

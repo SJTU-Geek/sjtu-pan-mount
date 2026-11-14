@@ -1,8 +1,10 @@
 // Abstraction of the remote cloud drive. The VFS only talks to this interface,
 // so the semantics layer can be tested against an in-memory implementation.
 #pragma once
+#include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "local_file.h"
@@ -19,6 +21,9 @@ struct RemoteEntry {
     // Opaque token that changes whenever the object content changes.
     std::string version;
 };
+
+// (offset, length) byte ranges.
+using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
 
 struct UploadCondition {
     // Fail with Status::Conflict when an object already exists at the path.
@@ -62,15 +67,22 @@ public:
     // Backends that upload straight from the local cache file (uploadFile)
     // instead of pulling bytes through a Reader.
     virtual bool uploadsFromFile() const { return false; }
+    // Non-zero when uploadFile can take `reuse` ranges: whole upload parts of
+    // this size whose bytes equal the same range of the current remote object
+    // (cond.expectedVersion). Those need not be in the cache file; the backend
+    // copies them server-side or fetches them itself.
+    virtual uint64_t reusePartSize() const { return 0; }
     // Uploads the first `size` bytes of `filePath`. mayCommit() is asked after
     // all data was read and right before the object becomes visible remotely;
     // when it says no the upload must be abandoned with Status::Cancelled (the
     // file changed meanwhile). cancelled() may be polled to stop early.
+    // `reuse`: (offset, length) ranges as described at reusePartSize().
     virtual Status uploadFile(const std::string& path, uint64_t size, const std::string& filePath,
                               const UploadCondition& cond, const std::function<bool()>& mayCommit,
-                              const std::function<bool()>& cancelled, RemoteEntry& out) {
+                              const std::function<bool()>& cancelled, const Ranges& reuse,
+                              RemoteEntry& out) {
         (void)path, (void)size, (void)filePath, (void)cond, (void)mayCommit, (void)cancelled,
-            (void)out;
+            (void)reuse, (void)out;
         return Status::Unknown;
     }
 

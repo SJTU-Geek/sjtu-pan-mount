@@ -102,7 +102,8 @@ Status HostBackend::upload(const std::string&, uint64_t, const Reader&, const Up
 
 Status HostBackend::uploadFile(const std::string& path, uint64_t size, const std::string& filePath,
                                const UploadCondition& cond, const std::function<bool()>& mayCommit,
-                               const std::function<bool()>& cancelled, RemoteEntry& out) {
+                               const std::function<bool()>& cancelled, const Ranges& reuse,
+                               RemoteEntry& out) {
     std::string id = "u" + std::to_string(nextUpload_++);
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -111,6 +112,12 @@ Status HostBackend::uploadFile(const std::string& path, uint64_t size, const std
     json params = {{"path", path}, {"size", size}, {"file", filePath}, {"uploadId", id}};
     if (cond.expectAbsent) params["ifAbsent"] = true;
     if (!cond.expectedVersion.empty()) params["ifVersion"] = cond.expectedVersion;
+    if (!reuse.empty()) {
+        // Ranges equal to the remote version ifVersion, not necessarily in the file.
+        json r = json::array();
+        for (auto& [off, len] : reuse) r.push_back(json::array({off, len}));
+        params["reuse"] = std::move(r);
+    }
     // Generous: 2 min plus 256 KiB/s for the data.
     int timeout = static_cast<int>(std::min<uint64_t>(120000 + size / 256, 6ull * 3600 * 1000));
     rpc::CallResult r = peer_.call("remote/upload", params, timeout, cancelled);

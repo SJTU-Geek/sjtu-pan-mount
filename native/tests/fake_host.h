@@ -4,7 +4,9 @@
 // own threads, like two processes over stdio. The host side answers remote/*
 // from a MemBackend "cloud" and does the real file handoff: it writes fetched
 // ranges into panfs's cache file, reads the cache file for uploads, asks
-// upload/commit before committing, and honours $/cancelRequest.
+// upload/commit before committing, and honours $/cancelRequest. Ranges marked
+// `reuse` come from the stored object (like a server-side copy), never from
+// the cache file.
 #pragma once
 #include <atomic>
 #include <chrono>
@@ -73,7 +75,8 @@ private:
 
 class FakeHost {
 public:
-    explicit FakeHost(std::shared_ptr<MemBackend> store)
+    // reusePartSize: announce reuse of unchanged upload parts (0 = off).
+    explicit FakeHost(std::shared_ptr<MemBackend> store, uint64_t reusePartSize = 4ull << 20)
         : store_(std::move(store)),
           toHost_([this](const std::string& l) { host_.handleLine(l); }),
           toFs_([this](const std::string& l) { fs_.handleLine(l); }),
@@ -83,6 +86,7 @@ public:
         host_.setInitialized();
         backend_ = std::make_shared<HostBackend>(fs_);
         backend_->attach();
+        backend_->setReusePartSize(reusePartSize);
         registerHost();
     }
 
@@ -106,6 +110,7 @@ public:
     std::shared_ptr<IBackend> backend() { return backend_; }
 
     std::atomic<int> commitRefusals{0}, cancels{0}, fileReads{0}, fileUploads{0};
+    std::atomic<uint64_t> reusedBytes{0}, fileBytes{0};  // upload data by source
     // Runs after the host read an upload's data and before it asks to commit.
     std::function<void()> beforeCommit;
     // Simulates the host going away.
@@ -211,6 +216,14 @@ private:
 
         uint64_t size = p.value("size", uint64_t{0});
         std::string data(size, '\0');
+        std::vector<std::pair<uint64_t, uint64_t>> reuse;
+        if (p.contains("reuse"))
+            for (auto& e : p["reuse"]) reuse.emplace_back(e[0].get<uint64_t>(), e[1].get<uint64_t>());
+        auto reused = [&](uint64_t off) {
+            for (auto& [o, l] : reuse)
+                if (off >= o && off < o + l) return true;
+            return false;
+        };
         LocalFile f;
         Status s = f.open(p.value("file", ""));
         const size_t chunk = 256 * 1024;
@@ -219,7 +232,14 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(d));
             if (cancelled) return r.fail(rpc::kRequestCancelled, "cancelled");
             size_t n = static_cast<size_t>(std::min<uint64_t>(chunk, size - off));
-            s = f.pread(off, data.data() + off, n);
+            if (reused(off)) {
+                // "Server-side copy" from the version the edit is based on.
+                s = store_->copyRange(p.value("path", ""), p.value("ifVersion", ""), off, n, data.data() + off);
+                reusedBytes += n;
+            } else {
+                s = f.pread(off, data.data() + off, n);
+                fileBytes += n;
+            }
         }
         if (s != Status::Ok) return reply(r, s);
         if (cancelled) return r.fail(rpc::kRequestCancelled, "cancelled");

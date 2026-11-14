@@ -16,6 +16,10 @@ public:
     Status list(const std::string& dir, std::vector<RemoteEntry>& out) override;
     Status read(const std::string& path, const std::string& version, uint64_t off, size_t len,
                 char* buf) override;
+    // Server-side read for a fake host's "copy part": not a download, so it
+    // is not counted in readCalls / readBytes and ignores injected faults.
+    Status copyRange(const std::string& path, const std::string& version, uint64_t off, size_t len,
+                     char* buf);
     Status upload(const std::string& path, uint64_t size, const Reader& reader,
                   const UploadCondition& cond, RemoteEntry& out) override;
     Status mkdir(const std::string& path, RemoteEntry& out) override;

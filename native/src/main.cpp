@@ -175,9 +175,9 @@ public:
             fillDemo(*be);
             backend_ = be;
         } else {
-            auto hb = std::make_shared<HostBackend>(server_);
-            hb->attach();  // host -> panfs "upload/commit"
-            backend_ = hb;
+            hostBackend_ = std::make_shared<HostBackend>(server_);
+            hostBackend_->attach();  // host -> panfs "upload/commit"
+            backend_ = hostBackend_;
         }
         registerMethods();
     }
@@ -256,10 +256,20 @@ private:
                                 "protocol version " + std::to_string(version) + " is not supported",
                                 {{"supported", json::array({rpc::kProtocolVersion})}});
         }
+        // The host can reuse unchanged upload parts (server-side copy): it tells
+        // us its part size, a multiple of our 1 MiB block.
+        uint64_t partSize = 0;
+        if (p.contains("capabilities") && p["capabilities"].is_object()) {
+            const json& reuse = p["capabilities"].value("uploadReuse", json::object());
+            if (reuse.is_object()) partSize = reuse.value("partSize", uint64_t{0});
+        }
+        bool reuse = hostBackend_ && partSize >= Vfs::kBlock && partSize % Vfs::kBlock == 0;
+        if (reuse) hostBackend_->setReusePartSize(partSize);
         server_.setInitialized();
         r.ok({{"protocolVersion", rpc::kProtocolVersion},
               {"serverInfo", {{"name", "panfs"}, {"version", PANFS_VERSION}}},
-              {"capabilities", {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "host"}}}});
+              {"capabilities",
+               {{"winfsp", winfsp_}, {"backend", cfg_.mem ? "memory" : "host"}, {"uploadReuse", reuse}}}});
     }
 
     void status(const rpc::Responder& r) {
@@ -337,6 +347,7 @@ private:
     rpc::Server server_;
     bool winfsp_ = false;
     std::shared_ptr<IBackend> backend_;
+    std::shared_ptr<HostBackend> hostBackend_;  // when backend_ is the host
 
     std::timed_mutex lifeMu_;  // serialises mount / unmount / shutdown
     std::mutex stateMu_;       // guards mounted_

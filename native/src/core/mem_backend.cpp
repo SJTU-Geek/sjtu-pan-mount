@@ -68,6 +68,17 @@ Status MemBackend::read(const std::string& path, const std::string& version, uin
     return Status::Ok;
 }
 
+Status MemBackend::copyRange(const std::string& path, const std::string& version, uint64_t off,
+                             size_t len, char* buf) {
+    std::lock_guard<std::mutex> g(mu_);
+    auto it = objs_.find(path);
+    if (it == objs_.end() || it->second.isDir) return Status::Conflict;
+    if (version != "v" + std::to_string(it->second.ver)) return Status::Conflict;
+    if (off + len > it->second.data.size()) return Status::Conflict;
+    memcpy(buf, it->second.data.data() + off, len);
+    return Status::Ok;
+}
+
 Status MemBackend::upload(const std::string& path, uint64_t size, const Reader& reader,
                           const UploadCondition& cond, RemoteEntry& out) {
     {

@@ -597,6 +597,77 @@ static void testCacheLimit() {
     CHECK(f.readAll("/a.bin") == pattern(A, 1));  // evicted data is fetched again
 }
 
+// Editing a little of a large file: only the parts with changes are fetched
+// and sent; the host reuses the others from the remote version (server-side copy).
+static void testPartialEditReuse() {
+    if (!g_viaHost) return;
+    Fixture f(10);
+    const uint64_t size = 20 * MB + 123;  // host parts of 4 MiB: five full, one partial
+    std::string expect = pattern(size, 5);
+    f.be->put("/big.bin", expect);
+    uint64_t fetched0 = f.be->readBytes.load();
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/big.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 9 * MB + 5, 7, "CHANGED", false, false, n, fi), Status::Ok);
+    f.vfs->cleanup(h, false);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    expect.replace(9 * MB + 5, 7, "CHANGED");
+    CHECK(f.remote("/big.bin") == expect);
+    CHECK(f.be->readBytes.load() - fetched0 == 4 * MB);  // part [8, 12) MiB only
+    CHECK(f.host->fileBytes.load() == 4 * MB);
+    CHECK(f.host->reusedBytes.load() == size - 4 * MB);
+    CHECK(f.readAll("/big.bin") == expect);  // never-fetched parts come from the new version
+
+    // Appending: every old full part is reused.
+    f.host->reusedBytes = 0;
+    f.host->fileBytes = 0;
+    CHECK_ST(f.vfs->open("/big.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, 0, 5, "TAIL!", true, false, n, fi), Status::Ok);
+    f.vfs->cleanup(h, false);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    expect += "TAIL!";
+    CHECK(f.remote("/big.bin") == expect);
+    CHECK(f.host->reusedBytes.load() == 20 * MB);
+    CHECK(f.host->fileBytes.load() == 123 + 5);
+
+    // A truncated-then-extended range is zeros, not old content: not reused.
+    CHECK_ST(f.vfs->open("/big.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->setSize(h, 2 * MB, fi), Status::Ok);
+    CHECK_ST(f.vfs->setSize(h, 10 * MB, fi), Status::Ok);
+    f.vfs->cleanup(h, false);
+    f.vfs->close(h);
+    CHECK(f.idle());
+    expect = expect.substr(0, 2 * MB) + std::string(8 * MB, '\0');
+    CHECK(f.remote("/big.bin") == expect);
+}
+
+// The remote file changed before a partial edit was uploaded, and the parts
+// left to the old version were never local: no conflict copy with holes.
+static void testPartialEditConflict() {
+    if (!g_viaHost) return;
+    Fixture f(200);
+    const uint64_t size = 12 * MB;
+    f.be->put("/c.bin", pattern(size, 6));
+    OpenFile* h = nullptr;
+    FileInfo fi;
+    size_t n = 0;
+    CHECK_ST(f.vfs->open("/c.bin", h, fi), Status::Ok);
+    CHECK_ST(f.vfs->write(h, MB + 1, 4, "MINE", false, false, n, fi), Status::Ok);
+    f.vfs->cleanup(h, false);
+    f.vfs->close(h);
+    f.be->put("/c.bin", pattern(size, 7));  // someone else saves first
+    for (int i = 0; i < 300 && !f.sawEvent("conflictKept"); i++)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(f.sawEvent("conflictKept"));
+    CHECK(f.remote("/c.bin") == pattern(size, 7));  // theirs is untouched
+    for (auto& p : f.be->paths()) CHECK(p.find("冲突副本") == std::string::npos);
+    CHECK(f.vfs->pendingUploads() == 1);  // ours is kept
+}
+
 static void testRemoteChangeAndErrors() {
     Fixture f;
     f.be->put("/live.txt", "one");
@@ -1052,6 +1123,8 @@ int main() {
         {"uploadRetry", testUploadRetry},
         {"retryNow", testRetryNow},
         {"cacheLimit", testCacheLimit},
+        {"partialEditReuse", testPartialEditReuse},
+        {"partialEditConflict", testPartialEditConflict},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},

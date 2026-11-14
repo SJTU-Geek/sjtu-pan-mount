@@ -60,6 +60,10 @@ struct Node : std::enable_shared_from_this<Node> {
     std::mutex io;
     LocalFile file;
     std::vector<bool> valid;         // per-block: local file holds the block
+    // per-block: written locally since `version` (the remote content this node
+    // is based on). Unchanged ranges below hydrateLimit equal that version, so
+    // an upload can let the host reuse them instead of fetching and resending.
+    std::vector<bool> changed;
     // Remote bytes below this offset are still meaningful. Blocks that start at
     // or beyond it never need fetching (they are local data or zeros).
     uint64_t hydrateLimit = 0;
@@ -598,6 +602,11 @@ void Vfs::markValid(Node* n, uint64_t b0, uint64_t b1) {
     for (uint64_t b = b0; b <= b1; b++) n->valid[b] = true;
 }
 
+void Vfs::markChanged(Node* n, uint64_t b0, uint64_t b1) {
+    if (n->changed.size() <= b1) n->changed.resize(b1 + 1, false);
+    for (uint64_t b = b0; b <= b1; b++) n->changed[b] = true;
+}
+
 // Opens the local cache file, creating a fresh (empty) cache when the node has
 // none, and resets the cache if the remote content changed. Caller holds io.
 Status Vfs::ensureFileOpen(const NodePtr& n) {
@@ -628,6 +637,7 @@ Status Vfs::ensureFileOpen(const NodePtr& n) {
         Status s = n->file.truncate(size);
         if (s != Status::Ok) return s;
         n->valid.assign(blocksFor(size), false);
+        n->changed.clear();
         n->hydrateLimit = size;
         n->cachedBytes = 0;
         std::lock_guard<std::mutex> g(mu_);
@@ -650,6 +660,7 @@ void Vfs::applyStale(const NodePtr& n) {
     n->file.truncate(0);  // discard old content so stale bytes can never leak
     n->file.truncate(size);
     n->valid.assign(blocksFor(size), false);
+    n->changed.clear();
     n->hydrateLimit = size;
     cachedBytes_ -= n->cachedBytes.exchange(0);
 }
@@ -758,6 +769,7 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
     s = n->file.pwrite(off, buf, len);
     if (s != Status::Ok) return s;
     markValid(n.get(), b0, b1);
+    markChanged(n.get(), b0, b1);
     transferred = len;
 
     std::lock_guard<std::mutex> g(mu_);
@@ -811,6 +823,7 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     s = n->file.truncate(0);
     if (s != Status::Ok) return s;
     n->valid.clear();
+    n->changed.clear();
     n->hydrateLimit = 0;  // the old remote content is irrelevant from now on
     cachedBytes_ -= n->cachedBytes.exchange(0);
 
@@ -893,6 +906,7 @@ void Vfs::dropCache(const NodePtr& n) {
     }
     n->file.close();
     n->valid.clear();
+    n->changed.clear();
     n->hydrateLimit = 0;
     cachedBytes_ -= n->cachedBytes.exchange(0);
     if (id.empty()) return;
@@ -1064,6 +1078,7 @@ void Vfs::recoverJournal() {
         std::string bits = j.value("valid", "");
         n->valid.resize(bits.size());
         for (size_t i = 0; i < bits.size(); i++) n->valid[i] = bits[i] == '1';
+        n->changed.assign(blocksFor(n->size), true);  // not journaled: assume all
         parent->children[key] = n;
         parent->mutSeq++;
         cached_.push_back(n);
@@ -1201,11 +1216,14 @@ void Vfs::runUpload(const NodePtr& n) {
         return n->file.pread(off, buf, len);
     };
 
-    // Host file handoff: the host reads the cache file itself. The file must
-    // hold every byte first (unmodified remote ranges are fetched), and the
-    // upload may only become visible if no write happened since it started.
+    // Host file handoff: the host reads the cache file itself, and the upload
+    // may only become visible if no write happened since it started. Every
+    // byte must be in the file, except whole parts without local changes when
+    // the host can reuse them from the remote version (server-side copy):
+    // editing a little of a large file then neither downloads nor resends the rest.
     std::string file;
     Status s = Status::Ok;
+    Ranges reuse;
     auto unchanged = [&] {
         std::lock_guard<std::mutex> g(mu_);
         return n->gen == startGen && !n->deleted && !n->cancelUpload;
@@ -1215,25 +1233,74 @@ void Vfs::runUpload(const NodePtr& n) {
         std::lock_guard<std::mutex> io(n->io);
         if (!unchanged()) s = Status::Cancelled;
         if (s == Status::Ok) s = ensureFileOpen(n);
-        if (s == Status::Ok && size > 0) s = fetchBlocks(n, 0, (size - 1) / kBlock);
+        uint64_t part = backend_->reusePartSize();
+        if (s == Status::Ok && part >= kBlock && part % kBlock == 0 && !cond.expectedVersion.empty()) {
+            for (uint64_t p = 0; p < size && s == Status::Ok; p += part) {
+                uint64_t pe = std::min(p + part, size);
+                bool same = pe <= n->hydrateLimit;  // all of it is remote content ...
+                for (uint64_t b = p / kBlock; same && b <= (pe - 1) / kBlock; b++)
+                    same = !(b < n->changed.size() && n->changed[b]);  // ... not touched here
+                if (!same) s = fetchBlocks(n, p / kBlock, (pe - 1) / kBlock);
+                else if (!reuse.empty() && reuse.back().first + reuse.back().second == p)
+                    reuse.back().second += pe - p;
+                else reuse.emplace_back(p, pe - p);
+            }
+        } else if (s == Status::Ok && size > 0) {
+            s = fetchBlocks(n, 0, (size - 1) / kBlock);
+        }
         std::lock_guard<std::mutex> g(mu_);
         file = dataPath(n->cacheId);
     }
-    auto doUpload = [&](const std::string& target, const UploadCondition& c, RemoteEntry& o) {
+    auto doUpload = [&](const std::string& target, const UploadCondition& c, const Ranges& r,
+                        RemoteEntry& o) {
         if (backend_->uploadsFromFile())
-            return backend_->uploadFile(target, size, file, c, unchanged, cancelled, o);
+            return backend_->uploadFile(target, size, file, c, unchanged, cancelled, r, o);
         return backend_->upload(target, size, reader, c, o);
     };
 
     RemoteEntry out;
-    if (s == Status::Ok) s = doUpload(path, cond, out);
+    bool attempted = s == Status::Ok;  // false: the data could not even be gathered
+    if (attempted) s = doUpload(path, cond, reuse, out);
     std::string conflictPath;
     if (s == Status::Conflict) {
         // Someone changed the remote file since we based our edit on it. Never
-        // overwrite silently: keep both, ours under a "conflict copy" name.
-        conflictPath = conflictName(path);
-        UploadCondition none;
-        s = doUpload(conflictPath, none, out);
+        // overwrite silently: keep both, ours under a "conflict copy" name. The
+        // copy needs all of our bytes, so ranges left to the old remote version
+        // must be fetched first; if that version is gone, no complete copy can
+        // be made and the edit stays local (never upload a copy with holes).
+        Status h = Status::Ok;
+        if (backend_->uploadsFromFile() && (!reuse.empty() || !attempted)) {
+            std::lock_guard<std::mutex> io(n->io);
+            if (!unchanged()) h = Status::Cancelled;
+            else if (size > 0) h = fetchBlocks(n, 0, (size - 1) / kBlock);
+        }
+        if (h == Status::Ok) {
+            conflictPath = conflictName(path);
+            UploadCondition none;
+            s = doUpload(conflictPath, none, Ranges{}, out);
+        } else {
+            if (h == Status::Conflict)
+                emit("conflictKept", path,
+                     "the remote file changed while it was edited here and the unchanged parts are "
+                     "not local, so no conflict copy can be made; the local changes are kept");
+            s = h;
+        }
+    }
+
+    // The remote object is now exactly our content: unchanged blocks that were
+    // never fetched can be read from the new version, and nothing differs any more.
+    uint64_t localBytes = 0;
+    if (s == Status::Ok && conflictPath.empty()) {
+        std::lock_guard<std::mutex> io(n->io);
+        std::lock_guard<std::mutex> g(mu_);
+        n->version = out.version;
+        n->onRemote = true;
+        if (n->gen == startGen && !n->deleted) {
+            n->hydrateLimit = size;
+            n->changed.assign(n->changed.size(), false);
+            for (uint64_t b = 0; b < n->valid.size(); b++)
+                if (n->valid[b] && b * kBlock < size) localBytes += std::min<uint64_t>(kBlock, size - b * kBlock);
+        }
     }
 
     bool done = false;
@@ -1257,10 +1324,10 @@ void Vfs::runUpload(const NodePtr& n) {
                 pending_.erase(n);
                 done = true;
                 if (conflictPath.empty()) {
-                    // The whole file is local now (an upload needs all of it):
-                    // count it toward the cache limit like downloaded data.
-                    uint64_t prev = n->cachedBytes.exchange(n->size);
-                    cachedBytes_ += n->size;
+                    // What is local now counts toward the cache limit like
+                    // downloaded data (reused parts may never have been fetched).
+                    uint64_t prev = n->cachedBytes.exchange(localBytes);
+                    cachedBytes_ += localBytes;
                     cachedBytes_ -= prev;
                     n->lastUse = ++useTick_;
                 }
