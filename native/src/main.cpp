@@ -135,6 +135,9 @@ void forwardEvent(rpc::Server& srv, const Event& e) {
     } else if (e.type == "uploadFailed") {
         p["reason"] = e.detail;
         srv.notify("upload/failed", p);
+    } else if (e.type == "copied") {
+        p["from"] = e.detail;  // copied server-side instead of uploaded
+        srv.notify("upload/copied", p);
     } else if (e.type == "conflict") {
         p["savedAs"] = e.detail;
         srv.notify("file/conflict", p);

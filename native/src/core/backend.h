@@ -86,6 +86,15 @@ public:
         return Status::Unknown;
     }
 
+    // Server-side copy of the remote file `from` (which must still be version
+    // `fromVersion`) to `to`, honouring cond for `to`. Status::Unknown when not
+    // supported: the caller uploads the data instead.
+    virtual Status copyFile(const std::string& from, const std::string& fromVersion,
+                            const std::string& to, const UploadCondition& cond, RemoteEntry& out) {
+        (void)from, (void)fromVersion, (void)to, (void)cond, (void)out;
+        return Status::Unknown;
+    }
+
     // Fails with Status::Exists when the name is taken.
     virtual Status mkdir(const std::string& path, RemoteEntry& out) = 0;
 

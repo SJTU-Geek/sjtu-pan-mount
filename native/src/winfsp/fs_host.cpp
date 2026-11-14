@@ -194,7 +194,16 @@ NTSTATUS GetSecurityByName(FSP_FILE_SYSTEM* fs, PWSTR name, PUINT32 attrs,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32,
+// The process behind a Create / Open and what it may do with the data.
+Opener openerOf(UINT32 grantedAccess) {
+    Opener who;
+    who.pid = FspFileSystemOperationProcessId();
+    who.readsData = (grantedAccess & FILE_READ_DATA) != 0;
+    who.writesData = (grantedAccess & (FILE_WRITE_DATA | FILE_APPEND_DATA)) != 0;
+    return who;
+}
+
+NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32 grantedAccess,
                 UINT32 fileAttributes, PSECURITY_DESCRIPTOR, UINT64 allocationSize, PVOID* pctx,
                 FSP_FSCTL_FILE_INFO* info) {
     FsHost* host = hostOf(fs);
@@ -202,7 +211,7 @@ NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32,
     OpenFile* h = nullptr;
     FileInfo fi;
     Status s = host->vfs().create(toCorePath(name), dir, h, fi, newAttrs(fileAttributes, dir),
-                                  dir ? 0 : allocationSize);
+                                  dir ? 0 : allocationSize, openerOf(grantedAccess));
     if (s != Status::Ok) return toNt(s);
     auto* ctx = new Ctx;
     ctx->h = h;
@@ -213,12 +222,12 @@ NTSTATUS Create(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32 createOptions, UINT32,
     return STATUS_SUCCESS;
 }
 
-NTSTATUS Open(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32, UINT32, PVOID* pctx,
+NTSTATUS Open(FSP_FILE_SYSTEM* fs, PWSTR name, UINT32, UINT32 grantedAccess, PVOID* pctx,
               FSP_FSCTL_FILE_INFO* info) {
     FsHost* host = hostOf(fs);
     OpenFile* h = nullptr;
     FileInfo fi;
-    Status s = host->vfs().open(toCorePath(name), h, fi);
+    Status s = host->vfs().open(toCorePath(name), h, fi, openerOf(grantedAccess));
     if (s != Status::Ok) return toNt(s);
     auto* ctx = new Ctx;
     ctx->h = h;

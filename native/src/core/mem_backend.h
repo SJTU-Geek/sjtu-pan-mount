@@ -16,6 +16,8 @@ public:
     Status list(const std::string& dir, std::vector<RemoteEntry>& out) override;
     Status read(const std::string& path, const std::string& version, uint64_t off, size_t len,
                 char* buf) override;
+    Status copyFile(const std::string& from, const std::string& fromVersion, const std::string& to,
+                    const UploadCondition& cond, RemoteEntry& out) override;
     // Server-side read for a fake host's "copy part": not a download, so it
     // is not counted in readCalls / readBytes and ignores injected faults.
     Status copyRange(const std::string& path, const std::string& version, uint64_t off, size_t len,
@@ -41,14 +43,17 @@ public:
     void erase(const std::string& path);
     std::vector<std::string> paths();
 
-    // The next call of `op` ("list","read","upload","mkdir","remove","move")
+    // The next call of `op` ("list","read","upload","copy","mkdir","remove","move")
     // fails with `s`; `times` < 0 means until cleared.
     void failNext(const std::string& op, Status s, int times = 1);
     void clearFailures();
 
-    std::atomic<int> listCalls{0}, readCalls{0}, uploadCalls{0}, removeCalls{0}, moveCalls{0};
+    std::atomic<int> listCalls{0}, readCalls{0}, uploadCalls{0}, removeCalls{0}, moveCalls{0},
+        copyCalls{0};
     std::atomic<uint64_t> readBytes{0};
     std::atomic<int> uploadChunkDelayMs{0};
+    std::atomic<int> copyDropReplies{0};  // copies that succeed but answer Timeout
+    std::atomic<int> readDelayMs{0};      // slow downloads
     std::atomic<int> activeUploads{0}, maxActiveUploads{0};
     uint64_t quotaTotal = 100ull << 30;
 

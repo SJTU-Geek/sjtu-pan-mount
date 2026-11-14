@@ -38,6 +38,8 @@ public:
                       const UploadCondition& cond, const std::function<bool()>& mayCommit,
                       const std::function<bool()>& cancelled, const Ranges& reuse,
                       RemoteEntry& out) override;
+    Status copyFile(const std::string& from, const std::string& fromVersion, const std::string& to,
+                    const UploadCondition& cond, RemoteEntry& out) override;
     Status mkdir(const std::string& path, RemoteEntry& out) override;
     Status remove(const std::string& path, bool isDir) override;
     Status move(const std::string& from, const std::string& to, bool isDir,

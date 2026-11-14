@@ -178,6 +178,17 @@ private:
             auto flag = cancelFlag(r.id());
             async([this, p, r, flag] { upload(p, r, *flag); });
         });
+        host_.on("remote/copy", [this](const json& p, const rpc::Responder& r) {
+            async([this, p, r] {
+                UploadCondition cond;
+                cond.expectAbsent = p.value("ifAbsent", false);
+                cond.expectedVersion = p.value("ifVersion", "");
+                RemoteEntry e;
+                Status s = store_->copyFile(p.value("from", ""), p.value("fromVersion", ""),
+                                            p.value("to", ""), cond, e);
+                reply(r, s, entryJson(e));
+            });
+        });
         host_.on("remote/mkdir", [this](const json& p, const rpc::Responder& r) {
             async([this, p, r] {
                 RemoteEntry e;

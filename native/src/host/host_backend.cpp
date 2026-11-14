@@ -132,6 +132,18 @@ Status HostBackend::uploadFile(const std::string& path, uint64_t size, const std
     return Status::Ok;
 }
 
+Status HostBackend::copyFile(const std::string& from, const std::string& fromVersion,
+                             const std::string& to, const UploadCondition& cond, RemoteEntry& out) {
+    json params = {{"from", from}, {"fromVersion", fromVersion}, {"to", to}};
+    if (cond.expectAbsent) params["ifAbsent"] = true;
+    if (!cond.expectedVersion.empty()) params["ifVersion"] = cond.expectedVersion;
+    rpc::CallResult r = peer_.call("remote/copy", params, metaTimeoutMs * 5);
+    if (!r.ok) return r.code == rpc::kMethodNotFound ? Status::Unknown : toStatus(r);
+    out = toEntry(r.result);
+    out.isDir = false;
+    return Status::Ok;
+}
+
 Status HostBackend::mkdir(const std::string& path, RemoteEntry& out) {
     rpc::CallResult r = peer_.call("remote/mkdir", {{"path", path}}, metaTimeoutMs);
     if (!r.ok) return toStatus(r);

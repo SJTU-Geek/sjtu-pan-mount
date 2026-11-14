@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -64,6 +65,11 @@ struct Node : std::enable_shared_from_this<Node> {
     // is based on). Unchanged ranges below hydrateLimit equal that version, so
     // an upload can let the host reuse them instead of fetching and resending.
     std::vector<bool> changed;
+    // Copy recognition (SJTU-Geek/J-AIDE#85): cloud files this file may be an
+    // exact copy of, the byte ranges written so far that equal all of them, and
+    // those written while a candidate could not be compared (checked before upload).
+    std::vector<CopyCandidate> copyFrom;
+    std::map<uint64_t, uint64_t> copyDone, copyPending;  // start -> end, merged
     // Remote bytes below this offset are still meaningful. Blocks that start at
     // or beyond it never need fetching (they are local data or zeros).
     uint64_t hydrateLimit = 0;
@@ -78,6 +84,30 @@ struct Node : std::enable_shared_from_this<Node> {
 namespace {
 
 uint64_t blocksFor(uint64_t size) { return (size + Vfs::kBlock - 1) / Vfs::kBlock; }
+
+// Sets of byte ranges [start, end), kept merged.
+using RangeSet = std::map<uint64_t, uint64_t>;
+void addRange(RangeSet& m, uint64_t s, uint64_t e) {
+    auto it = m.upper_bound(s);
+    if (it != m.begin() && std::prev(it)->second >= s) {
+        --it;
+        s = it->first;
+        e = std::max(e, it->second);
+        it = m.erase(it);
+    }
+    while (it != m.end() && it->first <= e) {
+        e = std::max(e, it->second);
+        it = m.erase(it);
+    }
+    m.emplace(s, e);
+}
+void truncateRanges(RangeSet& m, uint64_t size) {
+    m.erase(m.lower_bound(size), m.end());
+    if (!m.empty() && m.rbegin()->second > size) m.rbegin()->second = size;
+}
+bool coversAll(const RangeSet& m, uint64_t size) {
+    return m.size() == 1 && m.begin()->first == 0 && m.begin()->second >= size;
+}
 
 fs::path u8(const std::string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
 
@@ -443,7 +473,7 @@ Status Vfs::getInfo(const std::string& path, FileInfo& info) {
     return Status::Ok;
 }
 
-Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
+Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info, const Opener& who) {
     NodePtr n;
     Status s = resolve(path, n);
     if (s != Status::Ok) return s;
@@ -451,13 +481,14 @@ Status Vfs::open(const std::string& path, OpenFile*& h, FileInfo& info) {
     if (n->deleted) return Status::NotFound;
     n->opens++;
     touch(n.get());
+    if (who.pid && who.readsData && !who.writesData) noteReaderLocked(n, who.pid);
     fillInfoLocked(n.get(), info);
-    h = new OpenFile{n};
+    h = new OpenFile{n, who};
     return Status::Ok;
 }
 
 Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info,
-                   uint32_t attrs, uint64_t alloc) {
+                   uint32_t attrs, uint64_t alloc, const Opener& who) {
     if (opt_.readOnly) return Status::AccessDenied;
     std::string name = baseName(path);
     if (!validName(name)) return Status::InvalidName;
@@ -518,6 +549,10 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
     if (!directory) {
         std::unique_lock<std::mutex> io(n->io);
         s = ensureFileOpen(n);
+        if (s == Status::Ok && who.pid && who.writesData) {
+            std::lock_guard<std::mutex> g(mu_);
+            n->copyFrom = readersOfLocked(who.pid);  // a copy in the making?
+        }
         io.unlock();
         if (s != Status::Ok) {
             std::lock_guard<std::mutex> g(mu_);
@@ -526,7 +561,7 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
             return s;
         }
     }
-    h = new OpenFile{n};
+    h = new OpenFile{n, who};
     return Status::Ok;
 }
 
@@ -772,8 +807,14 @@ Status Vfs::write(OpenFile* h, uint64_t off, size_t len, const char* buf, bool t
         if (s != Status::Ok) return s;
     }
     bumpGen(n);
+    if (!n->copyFrom.empty()) checkCopy(n.get(), off, buf, len);
     s = n->file.pwrite(off, buf, len);
-    if (s != Status::Ok) return s;
+    if (s != Status::Ok) {
+        n->copyFrom.clear();
+        n->copyDone.clear();
+        n->copyPending.clear();
+        return s;
+    }
     markValid(n.get(), b0, b1);
     markChanged(n.get(), b0, b1);
     transferred = len;
@@ -805,6 +846,8 @@ Status Vfs::setSize(OpenFile* h, uint64_t newSize, FileInfo& info) {
     s = n->file.truncate(newSize);
     if (s != Status::Ok) return s;
     if (newSize < n->hydrateLimit) n->hydrateLimit = newSize;
+    truncateRanges(n->copyDone, newSize);  // re-extending adds zeros, not copied bytes
+    truncateRanges(n->copyPending, newSize);
     n->valid.resize(blocksFor(newSize), false);
 
     std::lock_guard<std::mutex> g(mu_);
@@ -831,6 +874,13 @@ Status Vfs::overwrite(OpenFile* h, FileInfo& info, uint32_t attrs, bool replaceA
     n->valid.clear();
     n->changed.clear();
     n->hydrateLimit = 0;  // the old remote content is irrelevant from now on
+    n->copyDone.clear();
+    n->copyPending.clear();
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        n->copyFrom = h->who.pid && h->who.writesData ? readersOfLocked(h->who.pid)
+                                                      : std::vector<CopyCandidate>{};
+    }
     cachedBytes_ -= n->cachedBytes.exchange(0);
 
     std::lock_guard<std::mutex> g(mu_);
@@ -945,6 +995,144 @@ void Vfs::maybeEvict() {
         }
     }
     for (auto& v : victims) dropCache(v);
+}
+
+// ---------------------------------------------------- copy recognition ----
+//
+// Explorer (CopyFile) copies within the drive by reading the source and writing
+// a new file; Windows offers no copy request a WinFsp file system could take.
+// So: when a process creates a file while it has cloud files open for reading,
+// those are candidates; every write must equal the same bytes of a candidate
+// (already in its cache, as the copier just read them), compared as it is
+// written or, if the source is busy right then, before the upload. Writes may
+// come in any order (overlapped I/O, the cache manager's lazy writer). If they
+// cover the whole file and match a candidate whose version did not change, the
+// cloud copies it server-side instead of us uploading it (runUpload).
+
+void Vfs::noteReaderLocked(const NodePtr& n, uint32_t pid) {
+    if (n->isDir || !n->onRemote || n->dirty || n->version.empty()) return;
+    auto& v = readers_[pid];
+    std::erase_if(v, [&](const CopyCandidate& c) {
+        auto p = c.node.lock();
+        return !p || p == n || p->opens == 0;
+    });
+    v.push_back({n, n->version, n->size});
+    if (v.size() > 16) v.erase(v.begin());
+    if (readers_.size() > 64)  // forget processes that are done
+        std::erase_if(readers_, [](auto& kv) {
+            return std::all_of(kv.second.begin(), kv.second.end(), [](const CopyCandidate& c) {
+                auto p = c.node.lock();
+                return !p || p->opens == 0;
+            });
+        });
+}
+
+std::vector<CopyCandidate> Vfs::readersOfLocked(uint32_t pid) {
+    std::vector<CopyCandidate> out;
+    auto it = readers_.find(pid);
+    if (it == readers_.end()) return out;
+    for (auto& c : it->second)
+        if (auto p = c.node.lock(); p && p->opens > 0 && !p->deleted) out.push_back(c);
+    return out;
+}
+
+void Vfs::checkCopy(Node* n, uint64_t off, const char* buf, size_t len) {
+    if (len == 0) return;
+    auto giveUp = [&] {
+        n->copyFrom.clear();
+        n->copyDone.clear();
+        n->copyPending.clear();
+    };
+    if (n->copyDone.size() + n->copyPending.size() > 4096) return giveUp();  // scattered: no copier
+    std::vector<char> theirs(len);
+    bool later = false;
+    std::erase_if(n->copyFrom, [&](const CopyCandidate& c) {
+        auto src = c.node.lock();
+        if (!src || src.get() == n || off + len > c.size) return true;
+        // The copier is usually reading the next part of the source right now
+        // (which may hold its lock for a download). Never wait for it while
+        // holding ours (two copies in opposite directions would deadlock):
+        // compare this range before the upload instead (copySource).
+        std::unique_lock<std::mutex> sio(src->io, std::try_to_lock);
+        auto compareLater = [&] {
+            later = true;
+            return false;  // keep the candidate
+        };
+        if (!sio.owns_lock()) return compareLater();
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (src->dirty || src->deleted || src->version != c.version) return true;
+        }
+        for (uint64_t b = off / kBlock; b <= (off + len - 1) / kBlock; b++)
+            if (needsFetch(src.get(), b)) return compareLater();
+        if (ensureFileOpen(src) != Status::Ok) return compareLater();
+        return src->file.pread(off, theirs.data(), len) != Status::Ok ||
+               memcmp(theirs.data(), buf, len) != 0;
+    });
+    if (n->copyFrom.empty()) return giveUp();
+    addRange(later ? n->copyPending : n->copyDone, off, off + len);
+}
+
+// Before uploading: is this file (generation `gen`, `size` bytes) a complete,
+// exact copy of a candidate? Compares the ranges left for later, holding one
+// file's lock at a time, and picks a source whose version did not change.
+bool Vfs::copySource(const NodePtr& n, uint64_t gen, uint64_t size, std::string& from,
+                     std::string& fromVersion) {
+    std::vector<CopyCandidate> cands;
+    RangeSet pending;
+    {
+        std::lock_guard<std::mutex> io(n->io);
+        std::lock_guard<std::mutex> g(mu_);
+        if (n->gen != gen || size == 0 || n->copyFrom.empty()) return false;
+        RangeSet written = n->copyDone;
+        for (auto& [s, e] : n->copyPending) addRange(written, s, e);
+        if (!coversAll(written, size)) return false;  // holes (zeros) are not copied bytes
+        for (auto& c : n->copyFrom)
+            if (c.size == size) cands.push_back(c);
+        pending = n->copyPending;
+    }
+    std::vector<char> ours, theirs;
+    for (auto& [s, e] : pending) {
+        for (uint64_t off = s; off < e && !cands.empty(); off += kBlock) {
+            size_t len = static_cast<size_t>(std::min<uint64_t>(kBlock, e - off));
+            ours.resize(len);
+            theirs.resize(len);
+            {
+                std::lock_guard<std::mutex> io(n->io);
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (n->gen != gen) return false;
+                }
+                if (ensureFileOpen(n) != Status::Ok || n->file.pread(off, ours.data(), len) != Status::Ok)
+                    return false;
+            }
+            std::erase_if(cands, [&](const CopyCandidate& c) {
+                auto src = c.node.lock();
+                if (!src) return true;
+                std::lock_guard<std::mutex> sio(src->io);
+                {
+                    std::lock_guard<std::mutex> g(mu_);
+                    if (src->dirty || src->deleted || src->version != c.version) return true;
+                }
+                for (uint64_t b = off / kBlock; b <= (off + len - 1) / kBlock; b++)
+                    if (needsFetch(src.get(), b)) return true;  // gone from the cache: no download for this
+                if (ensureFileOpen(src) != Status::Ok) return true;
+                return src->file.pread(off, theirs.data(), len) != Status::Ok ||
+                       memcmp(theirs.data(), ours.data(), len) != 0;
+            });
+        }
+    }
+    std::lock_guard<std::mutex> io(n->io);
+    std::lock_guard<std::mutex> g(mu_);
+    if (n->gen != gen) return false;
+    for (auto& c : cands)
+        if (auto src = c.node.lock(); src && !src->dirty && !src->deleted && src->onRemote &&
+                                      src->version == c.version) {
+            from = pathOfLocked(src.get());
+            fromVersion = c.version;
+            return true;
+        }
+    return false;
 }
 
 void Vfs::touch(Node* n) {
@@ -1266,12 +1454,27 @@ void Vfs::runUpload(const NodePtr& n) {
     std::string file;
     Status s = Status::Ok;
     Ranges reuse;
+    RemoteEntry out;
+
+    // Written as an exact copy of another cloud file: let the cloud copy it.
+    std::string copySrc, copyVer;
+    bool copied = false;
+    if (copySource(n, startGen, size, copySrc, copyVer)) {
+        Status cs = backend_->copyFile(copySrc, copyVer, path, cond, out);
+        copied = cs == Status::Ok;
+        if (copied) emit("copied", path, copySrc);
+        // No answer: the cloud may have copied it anyway. Uploading now would
+        // meet that copy as a conflict; try again later (the host treats a
+        // target that already is the source's version as copied).
+        else if (cs == Status::Timeout || cs == Status::Network || cs == Status::Busy) s = cs;
+    }
+
     auto unchanged = [&] {
         std::lock_guard<std::mutex> g(mu_);
         return n->gen == startGen && !n->deleted && !n->cancelUpload;
     };
     auto cancelled = [&] { return !unchanged(); };
-    if (backend_->uploadsFromFile()) {
+    if (backend_->uploadsFromFile() && !copied && s == Status::Ok) {
         std::lock_guard<std::mutex> io(n->io);
         if (!unchanged()) s = Status::Cancelled;
         if (s == Status::Ok) s = ensureFileOpen(n);
@@ -1300,9 +1503,8 @@ void Vfs::runUpload(const NodePtr& n) {
         return backend_->upload(target, size, reader, c, o);
     };
 
-    RemoteEntry out;
     bool attempted = s == Status::Ok;  // false: the data could not even be gathered
-    if (attempted) s = doUpload(path, cond, reuse, out);
+    if (attempted && !copied) s = doUpload(path, cond, reuse, out);
     std::string conflictPath;
     if (s == Status::Conflict) {
         // Someone changed the remote file since we based our edit on it. Never
@@ -1340,6 +1542,9 @@ void Vfs::runUpload(const NodePtr& n) {
         if (n->gen == startGen && !n->deleted) {
             n->hydrateLimit = size;
             n->changed.assign(n->changed.size(), false);
+            n->copyFrom.clear();
+            n->copyDone.clear();
+            n->copyPending.clear();
             for (uint64_t b = 0; b < n->valid.size(); b++)
                 if (n->valid[b] && b * kBlock < size) localBytes += std::min<uint64_t>(kBlock, size - b * kBlock);
         }

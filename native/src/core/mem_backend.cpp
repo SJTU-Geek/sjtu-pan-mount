@@ -56,6 +56,7 @@ Status MemBackend::list(const std::string& dir, std::vector<RemoteEntry>& out) {
 
 Status MemBackend::read(const std::string& path, const std::string& version, uint64_t off,
                         size_t len, char* buf) {
+    if (int d = readDelayMs.load(); d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
     std::lock_guard<std::mutex> g(mu_);
     readCalls++;
     if (Status s = fault("read"); s != Status::Ok) return s;
@@ -158,6 +159,38 @@ Status MemBackend::commitData(const std::string& path, const std::string& data,
     o.mtime = nowFileTime();
     out = entryOf(path, o);
     return Status::Ok;
+}
+
+Status MemBackend::copyFile(const std::string& from, const std::string& fromVersion,
+                            const std::string& to, const UploadCondition& cond, RemoteEntry& out) {
+    std::string data;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        copyCalls++;
+        if (Status s = fault("copy"); s != Status::Ok) return s;
+        auto src = objs_.find(from);
+        if (src == objs_.end() || src->second.isDir ||
+            fromVersion != "v" + std::to_string(src->second.ver))
+            return Status::Conflict;
+        data = src->second.data;
+    }
+    Status s = commitData(to, data, cond, out);
+    uploadCalls--;  // a copy, not an upload
+    if (s == Status::Conflict) {
+        // Like the host: a target that already holds the source's content
+        // (an earlier copy whose answer was lost) counts as copied.
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = objs_.find(to);
+        if (it != objs_.end() && !it->second.isDir && it->second.data == data) {
+            out = entryOf(to, it->second);
+            return Status::Ok;
+        }
+    }
+    if (s == Status::Ok && copyDropReplies > 0) {
+        copyDropReplies--;
+        return Status::Timeout;
+    }
+    return s;
 }
 
 Status MemBackend::mkdir(const std::string& path, RemoteEntry& out) {

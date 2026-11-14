@@ -71,8 +71,24 @@ struct Event {
 struct Node;
 using NodePtr = std::shared_ptr<Node>;
 
+// Who opens a file (WinFsp tells the process and the granted access). Lets the
+// Vfs recognise a process copying one cloud file into a new one.
+struct Opener {
+    uint32_t pid = 0;
+    bool readsData = false;
+    bool writesData = false;
+};
+
+// A cloud file a newly written file may turn out to be an exact copy of.
+struct CopyCandidate {
+    std::weak_ptr<Node> node;
+    std::string version;
+    uint64_t size = 0;
+};
+
 struct OpenFile {
     NodePtr node;
+    Opener who;
 };
 
 class Vfs {
@@ -90,9 +106,9 @@ public:
     void stop();
 
     Status getInfo(const std::string& path, FileInfo& info);
-    Status open(const std::string& path, OpenFile*& h, FileInfo& info);
+    Status open(const std::string& path, OpenFile*& h, FileInfo& info, const Opener& who = {});
     Status create(const std::string& path, bool directory, OpenFile*& h, FileInfo& info,
-                  uint32_t attrs = 0, uint64_t alloc = 0);
+                  uint32_t attrs = 0, uint64_t alloc = 0, const Opener& who = {});
     // Truncate-to-zero on an open file (CREATE_ALWAYS / TRUNCATE_EXISTING / supersede).
     // replaceAttrs: attributes become `attrs`; otherwise `attrs` are added.
     Status overwrite(OpenFile* h, FileInfo& info, uint32_t attrs = 0, bool replaceAttrs = false,
@@ -187,6 +203,13 @@ private:
     std::list<std::weak_ptr<Node>> cached_;
     std::atomic<uint64_t> useTick_{0};  // recency for cache eviction
     void touch(Node* n);
+    // Copy recognition (SJTU-Geek/J-AIDE#85).
+    std::map<uint32_t, std::vector<CopyCandidate>> readers_;  // per process, cloud files open for reading (mu_)
+    void noteReaderLocked(const NodePtr& n, uint32_t pid);
+    std::vector<CopyCandidate> readersOfLocked(uint32_t pid);
+    void checkCopy(Node* n, uint64_t off, const char* buf, size_t len);  // caller holds n->io
+    bool copySource(const NodePtr& n, uint64_t gen, uint64_t size, std::string& from,
+                    std::string& fromVersion);
     void janitorLoop();
     void dropIdleCaches(bool all);
     std::thread janitor_;

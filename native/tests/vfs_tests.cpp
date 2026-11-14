@@ -1,5 +1,6 @@
 // Semantics tests for the VFS layer against the in-memory backend.
 // Build (Linux):  g++ -std=c++20 -pthread -O1 -g src/core/*.cpp tests/vfs_tests.cpp -o vfs_tests
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -674,6 +675,161 @@ static void testPartialEditConflict() {
     CHECK(f.vfs->pendingUploads() == 1);  // ours is kept
 }
 
+// Issue #85: copying within the drive. A process that has a cloud file open
+// for reading and writes a new file with exactly its bytes is copying it; the
+// cloud copies the file server-side instead of panfs uploading it.
+static void testCopyRecognition() {
+    Fixture f(10);
+    const uint64_t size = 3 * MB + 77;
+    const std::string data = pattern(size, 8);
+    f.be->put("/src.bin", data);
+    f.be->put("/other.bin", pattern(size, 9));
+    f.be->put("/busy1.bin", pattern(size, 11));
+    f.be->put("/busy2.bin", pattern(size, 12));
+
+    // Like CopyFileEx: open the source, create the target, set its size, then
+    // write it chunk by chunk (not necessarily in order: overlapped I/O and the
+    // lazy writer reorder). `mutate` may change a chunk before it is written.
+    struct Copy {
+        uint32_t readerPid = 42, writerPid = 42;
+        bool reverse = false;
+        uint64_t stopAt = UINT64_MAX;  // leave the rest unwritten
+        std::function<void(uint64_t, std::string&)> mutate = nullptr;
+    };
+    auto copy = [&](const std::string& from, const std::string& to, const Copy& c) {
+        OpenFile *src = nullptr, *dst = nullptr;
+        FileInfo fi, di;
+        CHECK_ST(f.vfs->open(from, src, fi, Opener{c.readerPid, true, false}), Status::Ok);
+        CHECK_ST(f.vfs->create(to, false, dst, di, 0, 0, Opener{c.writerPid, true, true}), Status::Ok);
+        CHECK_ST(f.vfs->setSize(dst, fi.size, di), Status::Ok);
+        const uint64_t chunk = 768 * 1024;  // not block aligned
+        std::vector<uint64_t> offs;
+        for (uint64_t o = 0; o < fi.size && o < c.stopAt; o += chunk) offs.push_back(o);
+        if (c.reverse) std::reverse(offs.begin(), offs.end());
+        for (uint64_t o : offs) {
+            std::string buf(std::min<uint64_t>(chunk, fi.size - o), '\0');
+            size_t n = 0;
+            CHECK_ST(f.vfs->read(src, o, buf.size(), buf.data(), n), Status::Ok);
+            if (c.mutate) c.mutate(o, buf);
+            CHECK_ST(f.vfs->write(dst, o, buf.size(), buf.data(), false, false, n, di), Status::Ok);
+        }
+        f.vfs->cleanup(dst, false);
+        f.vfs->close(dst);
+        f.vfs->cleanup(src, false);
+        f.vfs->close(src);
+        CHECK(f.idle());
+    };
+    auto uploads = [&] { return f.be->uploadCalls.load(); };
+    auto copies = [&] { return f.be->copyCalls.load(); };
+
+    // An exact copy, written out of order: copied by the cloud, nothing uploaded.
+    int u0 = uploads(), c0 = copies();
+    copy("/src.bin", "/copy1.bin", Copy{.reverse = true});
+    CHECK(f.remote("/copy1.bin") == data);
+    CHECK(copies() == c0 + 1 && uploads() == u0);
+    CHECK(f.sawEvent("copied") && f.sawEvent("uploadDone"));
+    CHECK(f.readAll("/copy1.bin") == data);
+
+    // One byte differs: a normal upload of what was written.
+    std::string changed = data;
+    changed[size - 5] ^= 1;
+    u0 = uploads(), c0 = copies();
+    copy("/src.bin", "/copy2.bin", Copy{.mutate = [&](uint64_t o, std::string& b) {
+                                            if (size - 5 >= o && size - 5 < o + b.size()) b[size - 5 - o] ^= 1;
+                                        }});
+    CHECK(f.remote("/copy2.bin") == changed);
+    CHECK(copies() == c0 && uploads() == u0 + 1);
+
+    // Another process wrote it (it merely had the same bytes at hand): uploaded.
+    u0 = uploads(), c0 = copies();
+    copy("/src.bin", "/copy3.bin", Copy{.readerPid = 7, .writerPid = 8});
+    CHECK(f.remote("/copy3.bin") == data);
+    CHECK(copies() == c0 && uploads() == u0 + 1);
+
+    // Only part written, the rest left as zeros by the size set up front: uploaded.
+    u0 = uploads(), c0 = copies();
+    copy("/src.bin", "/copy4.bin", Copy{.stopAt = 2 * MB});
+    std::string partial = data.substr(0, 2 * MB + 256 * 1024) + std::string(size - 2 * MB - 256 * 1024, '\0');
+    CHECK(f.remote("/copy4.bin") == partial);
+    CHECK(copies() == c0 && uploads() == u0 + 1);
+
+    // The source changed in the cloud since it was read: the copy is refused
+    // and the bytes that were written are uploaded instead.
+    u0 = uploads(), c0 = copies();
+    copy("/src.bin", "/copy5.bin", Copy{.mutate = [&](uint64_t o, std::string& b) {
+                                            if (o + b.size() == size) f.be->put("/src.bin", pattern(size, 10));
+                                        }});
+    CHECK(f.remote("/copy5.bin") == data);
+    CHECK(copies() == c0 + 1 && uploads() == u0 + 1);
+
+    // A file opened for writing is never a source (it may be changing).
+    u0 = uploads(), c0 = copies();
+    {
+        OpenFile *src = nullptr, *dst = nullptr;
+        FileInfo fi, di;
+        size_t n = 0;
+        std::string other = pattern(size, 9);
+        CHECK_ST(f.vfs->open("/other.bin", src, fi, Opener{42, true, true}), Status::Ok);
+        CHECK_ST(f.vfs->read(src, 0, size, other.data(), n), Status::Ok);
+        CHECK_ST(f.vfs->create("/copy6.bin", false, dst, di, 0, 0, Opener{42, true, true}), Status::Ok);
+        CHECK_ST(f.vfs->write(dst, 0, size, other.data(), false, false, n, di), Status::Ok);
+        f.vfs->cleanup(dst, false);
+        f.vfs->close(dst);
+        f.vfs->cleanup(src, false);
+        f.vfs->close(src);
+        CHECK(f.idle());
+        CHECK(f.remote("/copy6.bin") == pattern(size, 9));
+    }
+    CHECK(copies() == c0 && uploads() == u0 + 1);
+
+    // The cloud copied it but the answer was lost: retried as a copy later
+    // (finding it done), never uploaded into a conflict.
+    u0 = uploads(), c0 = copies();
+    f.be->copyDropReplies = 1;
+    copy("/other.bin", "/copy7.bin", Copy{});  // (/src.bin changed in the cloud above)
+    CHECK(f.remote("/copy7.bin") == pattern(size, 9));
+    CHECK(copies() == c0 + 2 && uploads() == u0 && f.be->copyDropReplies == 0);
+
+    // The copier reads the next part of the source while writing the last one
+    // (CopyFileEx does), so the source is busy downloading when that write
+    // comes: the range is compared before the upload instead, and a difference
+    // there still means an upload.
+    for (bool alter : {false, true}) {
+        const std::string from = alter ? "/busy2.bin" : "/busy1.bin";
+        std::string expect = pattern(size, alter ? 12 : 11);
+        if (alter) expect[10] ^= 1;
+        u0 = uploads(), c0 = copies();
+        OpenFile *src = nullptr, *dst = nullptr;
+        FileInfo fi, di;
+        size_t n = 0;
+        CHECK_ST(f.vfs->open(from, src, fi, Opener{42, true, false}), Status::Ok);
+        CHECK_ST(f.vfs->create(from + ".copy", false, dst, di, 0, 0, Opener{42, true, true}), Status::Ok);
+        std::string first(MB, '\0'), rest(size - MB, '\0');
+        CHECK_ST(f.vfs->read(src, 0, MB, first.data(), n), Status::Ok);
+        if (alter) first[10] ^= 1;
+        f.be->readDelayMs = 300;
+        std::thread reader([&] {
+            size_t m = 0;
+            CHECK_ST(f.vfs->read(src, MB, rest.size(), rest.data(), m), Status::Ok);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));  // the download holds the source
+        CHECK_ST(f.vfs->write(dst, 0, MB, first.data(), false, false, n, di), Status::Ok);
+        reader.join();
+        f.be->readDelayMs = 0;
+        CHECK_ST(f.vfs->write(dst, MB, rest.size(), rest.data(), false, false, n, di), Status::Ok);
+        f.vfs->cleanup(dst, false);
+        f.vfs->close(dst);
+        f.vfs->cleanup(src, false);
+        f.vfs->close(src);
+        CHECK(f.idle());
+        CHECK(f.remote(from + ".copy") == expect);
+        if (alter) CHECK(copies() == c0 && uploads() == u0 + 1);
+        else CHECK(copies() == c0 + 1 && uploads() == u0);
+    }
+    for (auto& p : f.be->paths()) CHECK(p.find("冲突副本") == std::string::npos);
+    CHECK(f.journalLeft() == 0);
+}
+
 // Issue #86: transfers leave nothing behind. An uploaded file's local copy
 // goes right away (or when it is closed), read data once it was unused for
 // cacheIdleMs, and everything clean when the drive is unmounted.
@@ -1179,6 +1335,7 @@ int main() {
         {"cacheCleanup", testCacheCleanup},
         {"partialEditReuse", testPartialEditReuse},
         {"partialEditConflict", testPartialEditConflict},
+        {"copyRecognition", testCopyRecognition},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},
