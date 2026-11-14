@@ -1,5 +1,6 @@
 #include "mem_backend.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <thread>
@@ -42,15 +43,36 @@ RemoteEntry MemBackend::entryOf(const std::string& path, const Obj& o) const {
     return e;
 }
 
-Status MemBackend::list(const std::string& dir, std::vector<RemoteEntry>& out) {
-    std::lock_guard<std::mutex> g(mu_);
-    listCalls++;
-    if (Status s = fault("list"); s != Status::Ok) return s;
-    auto it = objs_.find(dir);
-    if (it == objs_.end() || !it->second.isDir) return Status::NotFound;
+Status MemBackend::listPage(const std::string& dir, int page, std::vector<RemoteEntry>& out,
+                            bool& more, uint64_t& total) {
+    more = false;
+    total = 0;
+    size_t size = static_cast<size_t>(std::max(0, listPageSize.load()));
+    if (size == 0) return IBackend::listPage(dir, page, out, more, total);
+    std::vector<RemoteEntry> all;
+    Status s = list(dir, all);  // sorted by path: pages are stable
     out.clear();
-    for (auto& [p, o] : objs_)
-        if (p != "/" && parentPath(p) == dir) out.push_back(entryOf(p, o));
+    if (s != Status::Ok) return s;
+    size_t from = static_cast<size_t>(page - 1) * size;
+    for (size_t i = from; i < all.size() && i < from + size; i++) out.push_back(all[i]);
+    more = from + size < all.size();
+    total = all.size();
+    return Status::Ok;
+}
+
+Status MemBackend::list(const std::string& dir, std::vector<RemoteEntry>& out) {
+    if (int d = listDelayMs.load(); d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        listCalls++;
+        if (Status s = fault("list"); s != Status::Ok) return s;
+        auto it = objs_.find(dir);
+        if (it == objs_.end() || !it->second.isDir) return Status::NotFound;
+        out.clear();
+        for (auto& [p, o] : objs_)
+            if (p != "/" && parentPath(p) == dir) out.push_back(entryOf(p, o));
+    }
+    if (int d = listReplyDelayMs.load(); d > 0) std::this_thread::sleep_for(std::chrono::milliseconds(d));
     return Status::Ok;
 }
 

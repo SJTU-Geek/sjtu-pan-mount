@@ -47,8 +47,11 @@ struct Node : std::enable_shared_from_this<Node> {
 
     // ---- directory listing state (guarded by Vfs::mu_) ----
     bool listed = false;
+    bool partial = false;            // first listing still coming in (or broke off)
     Clock::time_point listedAt{};
     uint64_t mutSeq = 0;             // bumped on every local change of children
+    std::shared_ptr<ListJob> listJob;  // listing in flight
+    Status listStatus = Status::Ok;  // of the last listing job
 
     // ---- upload state (guarded by Vfs::mu_) ----
     bool uploading = false;
@@ -79,6 +82,24 @@ struct Node : std::enable_shared_from_this<Node> {
     std::atomic<uint64_t> lastUse{0};      // Vfs::useTick_ at the last open / read / upload
     std::atomic<int64_t> lastUseMs{0};     // ... and when (steady clock), for idle expiry
     bool dropOnClose = false;              // uploaded while open: drop the local copy on close (mu_)
+};
+
+// One listing of a directory: its first page is fetched by the caller of
+// ensureListed, further pages by the lister threads. Guarded by Vfs::mu_.
+struct ListJob {
+    std::string path;           // of the directory when the listing started
+    bool refresh = false;       // it had a complete listing before: report differences
+    bool firstDone = false;     // page 1 merged (or the listing ended)
+    bool done = false;
+    Status status = Status::Ok;
+    int lastPage = 1;           // highest page queued
+    int inFlight = 0;           // pages queued or being fetched
+    uint64_t seq = 0;           // the directory's mutSeq when page 1 was asked for
+    uint64_t total = 0;         // entries according to page 1 (0 = not told)
+    bool moved = false;         // a later page told another total: boundaries shifted
+    std::set<std::string> seen;          // keys in the pages so far
+    std::set<std::string> goneLocally;   // keys removed here meanwhile: not resurrected
+    std::map<std::string, std::weak_ptr<Node>> before;  // children when page 1 came in
 };
 
 namespace {
@@ -244,6 +265,8 @@ Status Vfs::start() {
     for (int i = 0; i < nWorkers; i++)
         workers_.emplace_back([this, i] { workerLoop(i == 0); });
     if (opt_.cacheIdleMs > 0) janitor_ = std::thread([this] { janitorLoop(); });
+    for (int i = 0; i < std::max(1, opt_.listWorkers); i++)
+        listers_.emplace_back([this] { listerLoop(); });
     return Status::Ok;
 }
 
@@ -256,9 +279,18 @@ void Vfs::stop() {
     }
     workCv_.notify_all();
     janitorCv_.notify_all();
+    listWorkCv_.notify_all();
+    listDoneCv_.notify_all();
     for (auto& w : workers_)
         if (w.joinable()) w.join();
     workers_.clear();
+    for (auto& w : listers_)
+        if (w.joinable()) w.join();
+    listers_.clear();
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        listQueue_.clear();
+    }
     if (janitor_.joinable()) janitor_.join();
     dropIdleCaches(true);  // nothing clean outlives the mount
     std::lock_guard<std::mutex> g(mu_);
@@ -303,6 +335,7 @@ void Vfs::detachLocked(const NodePtr& n) {
         auto it = n->parent->children.find(lowerKey(n->name));
         if (it != n->parent->children.end() && it->second == n) n->parent->children.erase(it);
         n->parent->mutSeq++;
+        if (n->parent->listJob) n->parent->listJob->goneLocally.insert(lowerKey(n->name));
     }
     std::function<void(const NodePtr&, const std::string&)> mark =
         [&](const NodePtr& x, const std::string& p) {
@@ -318,7 +351,52 @@ void Vfs::detachLocked(const NodePtr& n) {
     idleCv_.notify_all();
 }
 
-void Vfs::mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced) {
+void Vfs::mergeEntryLocked(const NodePtr& dir, const RemoteEntry& e, const std::string& key,
+                           std::vector<DirChange>* changes) {
+    auto report = [&](DirChange::Kind kind, bool isDir) {
+        if (changes) changes->push_back({kind, joinPath(pathOfLocked(dir.get()), e.name), isDir});
+    };
+    auto it = dir->children.find(key);
+    if (it != dir->children.end()) {
+        NodePtr c = it->second;
+        if (c->dirty || c->uploading) return;  // local state wins
+        if (c->isDir != e.isDir) {
+            if (hasDirty(c.get())) return;
+            uint64_t seq = dir->mutSeq;
+            detachLocked(c);
+            dir->mutSeq = seq;  // a merge is not a local mutation
+            report(DirChange::Removed, c->isDir);
+        } else {
+            c->name = e.name;
+            c->onRemote = true;
+            if (!c->isDir && (c->version != e.version || c->size != e.size)) {
+                c->stale = true;
+                c->size = e.size;
+                c->mtime = e.mtime;
+                c->version = e.version;
+                report(DirChange::Modified, false);
+            }
+            if (c->isDir) c->mtime = e.mtime;
+            c->ctime = e.ctime;
+            return;
+        }
+    }
+    auto n = std::make_shared<Node>();
+    n->id = nextId_++;
+    n->name = e.name;
+    n->isDir = e.isDir;
+    n->parent = dir.get();
+    n->size = e.size;
+    n->ctime = e.ctime;
+    n->mtime = e.mtime;
+    n->version = e.version;
+    n->onRemote = true;
+    dir->children[key] = n;
+    report(DirChange::Added, e.isDir);
+}
+
+void Vfs::mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced,
+                       std::vector<DirChange>* changes) {
     auto now = Clock::now();
     if (raced && dir->listed) {
         // A local mutation happened while the listing was in flight; the
@@ -333,39 +411,7 @@ void Vfs::mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents,
         if (e.name.empty()) continue;
         std::string key = lowerKey(e.name);
         if (!seen.insert(key).second) continue;  // case-insensitive duplicate: first wins
-        auto it = dir->children.find(key);
-        if (it != dir->children.end()) {
-            NodePtr c = it->second;
-            if (c->dirty || c->uploading) continue;  // local state wins
-            if (c->isDir != e.isDir) {
-                if (hasDirty(c.get())) continue;
-                detachLocked(c);
-                it = dir->children.end();
-            } else {
-                c->name = e.name;
-                c->onRemote = true;
-                if (!c->isDir && (c->version != e.version || c->size != e.size)) {
-                    c->stale = true;
-                    c->size = e.size;
-                    c->mtime = e.mtime;
-                    c->version = e.version;
-                }
-                if (c->isDir) c->mtime = e.mtime;
-                c->ctime = e.ctime;
-                continue;
-            }
-        }
-        auto n = std::make_shared<Node>();
-        n->id = nextId_++;
-        n->name = e.name;
-        n->isDir = e.isDir;
-        n->parent = dir.get();
-        n->size = e.size;
-        n->ctime = e.ctime;
-        n->mtime = e.mtime;
-        n->version = e.version;
-        n->onRemote = true;
-        dir->children[key] = n;
+        mergeEntryLocked(dir, e, key, changes);
     }
     if (!raced) {
         std::vector<NodePtr> gone;
@@ -381,46 +427,224 @@ void Vfs::mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents,
             uint64_t seq = dir->mutSeq;
             detachLocked(c);
             dir->mutSeq = seq;  // a merge is not a local mutation
+            if (changes)
+                changes->push_back({DirChange::Removed, joinPath(pathOfLocked(dir.get()), c->name), c->isDir});
         }
     }
     dir->listed = true;
+    dir->partial = false;
     dir->listedAt = now;
+}
+
+void Vfs::mergePageLocked(const NodePtr& dir, ListJob& job, const std::vector<RemoteEntry>& ents,
+                          std::vector<DirChange>* changes) {
+    for (auto& e : ents) {
+        if (e.name.empty()) continue;
+        std::string key = lowerKey(e.name);
+        if (!job.seen.insert(key).second) continue;
+        // Deleted or renamed away here after this page was sent: the page is older.
+        if (job.goneLocally.count(key)) continue;
+        mergeEntryLocked(dir, e, key, changes);
+    }
+}
+
+// All pages are in: what was listed before and is in none of them is gone.
+// Unless the directory changed while the pages came (here or in the cloud):
+// entries then shift between pages and one may be in none of them. Remove
+// nothing and list again soon.
+void Vfs::finishListLocked(const NodePtr& dir, const std::shared_ptr<ListJob>& job,
+                           std::vector<DirChange>* changes) {
+    bool shifted = job->moved || dir->mutSeq != job->seq;
+    for (auto& [key, weak] : job->before) {
+        if (shifted) break;
+        if (job->seen.count(key)) continue;
+        NodePtr c = weak.lock();
+        auto it = dir->children.find(key);
+        if (!c || it == dir->children.end() || it->second != c) continue;  // changed here meanwhile
+        if (hasDirty(c.get())) {
+            if (!c->isDir) c->onRemote = false;
+            continue;
+        }
+        uint64_t seq = dir->mutSeq;
+        detachLocked(c);
+        dir->mutSeq = seq;
+        if (changes)
+            changes->push_back({DirChange::Removed, joinPath(pathOfLocked(dir.get()), c->name), c->isDir});
+    }
+    dir->listed = true;
+    dir->partial = false;
+    dir->listedAt = Clock::now();
+    if (shifted)
+        dir->listedAt -= std::chrono::milliseconds(opt_.dirTtlMs) - std::chrono::milliseconds(
+                             (std::min)(opt_.dirTtlMs, 1000));
+    endListLocked(dir, job, Status::Ok);
+}
+
+void Vfs::endListLocked(const NodePtr& dir, const std::shared_ptr<ListJob>& job, Status s) {
+    job->status = s;
+    job->firstDone = job->done = true;
+    if (dir->listJob == job) dir->listJob = nullptr;
+    dir->listStatus = s;
+    if (s != Status::Ok && dir->listed) {
+        // Broke off: keep what arrived and list again in a few seconds.
+        auto ttl = std::chrono::milliseconds(opt_.dirTtlMs);
+        dir->listedAt = Clock::now() - ttl + (std::min)(ttl, std::chrono::milliseconds(3000));
+    }
+}
+
+Status Vfs::awaitListingLocked(std::unique_lock<std::mutex>& lk, const NodePtr& dir) {
+    if (!dir->partial) return Status::Ok;
+    // The name may be on a page not fetched yet.
+    if (auto job = dir->listJob) listDoneCv_.wait(lk, [&] { return job->done || stopping_; });
+    if (stopping_) return Status::Cancelled;
+    if (dir->deleted) return Status::NotFound;
+    if (!dir->partial) return Status::Ok;
+    return dir->listStatus != Status::Ok ? dir->listStatus : Status::Network;  // cannot tell
 }
 
 Status Vfs::ensureListed(const NodePtr& dir, bool force) {
     for (int attempt = 0; attempt < 3; attempt++) {
+        std::shared_ptr<ListJob> job;
         std::string path;
         uint64_t seq;
+        bool refresh;
         {
-            std::lock_guard<std::mutex> g(mu_);
+            std::unique_lock<std::mutex> lk(mu_);
             if (!dir->isDir) return Status::NotDirectory;
             if (dir->deleted) return Status::NotFound;
-            if (!force && dir->listed &&
-                Clock::now() - dir->listedAt < std::chrono::milliseconds(opt_.dirTtlMs))
-                return Status::Ok;
+            if (!force) {
+                while (auto running = dir->listJob) {
+                    // Being listed: share its first page; the rest follows in the background.
+                    listDoneCv_.wait(lk, [&] { return running->firstDone || stopping_; });
+                    if (stopping_) return Status::Cancelled;
+                    if (dir->deleted) return Status::NotFound;
+                    if (dir->listed) return Status::Ok;
+                    if (running->status != Status::Ok) return running->status;
+                    // Ended without a listing (its caller lists again): wait for that.
+                }
+                if (dir->listed &&
+                    Clock::now() - dir->listedAt < std::chrono::milliseconds(opt_.dirTtlMs))
+                    return Status::Ok;
+                job = std::make_shared<ListJob>();
+                dir->listJob = job;
+            }
             path = pathOfLocked(dir.get());
             seq = dir->mutSeq;
+            refresh = dir->listed && !dir->partial;
         }
         std::vector<RemoteEntry> ents;
-        Status s = backend_->list(path, ents);
-        if (s != Status::Ok) {
-            // Offline, timed out, or waiting for the user to log in again: keep
-            // working from the listing we have (new files queue for upload, an
-            // existing name still opens) and ask again in a few seconds. Never
-            // for a forced listing: those guard deletes and must see the server.
+        bool more = false;
+        uint64_t total = 0;
+        Status s = backend_->listPage(path, 1, ents, more, total);
+        std::vector<DirChange> changes;
+        Status result = Status::Ok;
+        bool retry = false, queued = false;
+        {
             std::lock_guard<std::mutex> g(mu_);
-            if (force || !dir->listed || !isTransient(s)) return s;
-            auto ttl = std::chrono::milliseconds(opt_.dirTtlMs);
-            dir->listedAt = Clock::now() - ttl + (std::min)(ttl, std::chrono::milliseconds(3000));
-            return Status::Ok;
+            if (s != Status::Ok) {
+                if (job) endListLocked(dir, job, s);
+                // Offline, timed out, or waiting for the user to log in again: keep
+                // working from the listing we have (new files queue for upload, an
+                // existing name still opens) and ask again in a few seconds. Never
+                // for a forced listing: those guard deletes and must see the server.
+                if (force || !dir->listed || !isTransient(s)) {
+                    result = s;
+                } else {
+                    auto ttl = std::chrono::milliseconds(opt_.dirTtlMs);
+                    dir->listedAt = Clock::now() - ttl + (std::min)(ttl, std::chrono::milliseconds(3000));
+                }
+            } else if (!more) {
+                bool raced = dir->mutSeq != seq;
+                if (raced && !dir->listed && attempt < 2) retry = true;  // nothing to fall back on
+                else mergeListing(dir, ents, raced && attempt < 2, refresh ? &changes : nullptr);
+                if (job) endListLocked(dir, job, Status::Ok);
+            } else if (!job) {
+                // Forced (a delete check): it has entries, which is all that matters.
+                ListJob once;
+                mergePageLocked(dir, once, ents, refresh ? &changes : nullptr);
+            } else if (!dir->deleted) {
+                // A large directory: show the first page now, the others follow.
+                for (auto& [k, c] : dir->children) job->before[k] = c;
+                job->path = path;
+                job->refresh = refresh;
+                job->seq = seq;
+                job->total = total;
+                mergePageLocked(dir, *job, ents, refresh ? &changes : nullptr);
+                if (!dir->listed) dir->partial = true;
+                dir->listed = true;
+                dir->listedAt = Clock::now();
+                job->firstDone = true;
+                uint64_t per = ents.size();
+                uint64_t pages = total > per ? (total + per - 1) / per : 2;
+                job->lastPage = static_cast<int>((std::min<uint64_t>)(pages, 1u << 20));
+                for (int p = 2; p <= job->lastPage; p++) listQueue_.push_back({dir, job, p});
+                job->inFlight = job->lastPage - 1;
+                queued = true;
+            } else {
+                endListLocked(dir, job, Status::NotFound);
+                result = Status::NotFound;
+            }
         }
-        std::lock_guard<std::mutex> g(mu_);
-        bool raced = dir->mutSeq != seq;
-        if (raced && !dir->listed && attempt < 2) continue;  // nothing to fall back on: retry
-        mergeListing(dir, ents, raced && attempt < 2);
-        return Status::Ok;
+        listDoneCv_.notify_all();
+        if (queued) listWorkCv_.notify_all();
+        notifyChanges(changes);
+        if (retry) continue;
+        return result;
     }
     return Status::Ok;
+}
+
+void Vfs::listerLoop() {
+    std::unique_lock<std::mutex> lk(mu_);
+    for (;;) {
+        listWorkCv_.wait(lk, [&] { return stopping_ || !listQueue_.empty(); });
+        if (stopping_) return;
+        PageTask t = std::move(listQueue_.front());
+        listQueue_.pop_front();
+        ListJob& job = *t.job;
+        if (job.done) continue;  // broke off
+        std::string path = job.path;
+        lk.unlock();
+        std::vector<RemoteEntry> ents;
+        bool more = false;
+        uint64_t total = 0;
+        Status s = backend_->listPage(path, t.page, ents, more, total);
+        std::vector<DirChange> changes;
+        lk.lock();
+        if (!job.done) {
+            if (t.dir->deleted) {
+                endListLocked(t.dir, t.job, Status::NotFound);
+            } else if (s != Status::Ok) {
+                endListLocked(t.dir, t.job, s);
+            } else {
+                // Explorer already shows the first page: report every new entry.
+                mergePageLocked(t.dir, job, ents, &changes);
+                if (total && job.total && total != job.total) job.moved = true;
+                job.inFlight--;
+                if (more && t.page == job.lastPage) {  // grew meanwhile, or no total given
+                    listQueue_.push_back({t.dir, t.job, ++job.lastPage});
+                    job.inFlight++;
+                    listWorkCv_.notify_one();
+                }
+                if (job.inFlight == 0) finishListLocked(t.dir, t.job, &changes);
+            }
+        }
+        lk.unlock();
+        listDoneCv_.notify_all();
+        notifyChanges(changes);
+        lk.lock();
+    }
+}
+
+void Vfs::setChangeListener(std::function<void(const std::vector<DirChange>&)> fn) {
+    std::lock_guard<std::mutex> g(changeMu_);
+    onChange_ = std::move(fn);
+}
+
+void Vfs::notifyChanges(const std::vector<DirChange>& changes) {
+    if (changes.empty()) return;
+    std::lock_guard<std::mutex> g(changeMu_);  // also keeps a listener alive while it runs
+    if (onChange_) onChange_(changes);
 }
 
 Status Vfs::resolve(const std::string& path, NodePtr& out) {
@@ -436,9 +660,15 @@ Status Vfs::resolve(const std::string& path, NodePtr& out) {
         Status s = ensureListed(cur);
         if (s == Status::NotFound) return Status::PathNotFound;
         if (s != Status::Ok) return s;
-        std::lock_guard<std::mutex> g(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
         auto it = cur->children.find(lowerKey(parts[i]));
-        if (it == cur->children.end()) return last ? Status::NotFound : Status::PathNotFound;
+        if (it == cur->children.end()) {
+            s = awaitListingLocked(lk, cur);
+            if (s == Status::NotFound) return Status::PathNotFound;
+            if (s != Status::Ok) return s;
+            it = cur->children.find(lowerKey(parts[i]));
+            if (it == cur->children.end()) return last ? Status::NotFound : Status::PathNotFound;
+        }
         cur = it->second;
     }
     out = cur;
@@ -503,7 +733,11 @@ Status Vfs::create(const std::string& path, bool directory, OpenFile*& h, FileIn
 
     std::string key = lowerKey(name), full;
     {
-        std::lock_guard<std::mutex> g(mu_);
+        std::unique_lock<std::mutex> lk(mu_);
+        if (!parent->children.count(key)) {
+            s = awaitListingLocked(lk, parent);  // the name may be on a page still coming
+            if (s != Status::Ok) return s == Status::NotFound ? Status::PathNotFound : s;
+        }
         if (parent->children.count(key)) return Status::Exists;
         full = joinPath(pathOfLocked(parent.get()), name);
     }
@@ -1752,6 +1986,10 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
     if (s != Status::Ok) return s == Status::NotFound ? Status::PathNotFound : s;
 
     std::unique_lock<std::mutex> lk(mu_);
+    if (!dparent->children.count(lowerKey(toName))) {
+        s = awaitListingLocked(lk, dparent);  // the target may be on a page still coming
+        if (s != Status::Ok) return s == Status::NotFound ? Status::PathNotFound : s;
+    }
     if (src == root_) return Status::AccessDenied;
     if (src->deleted) return Status::NotFound;
     for (Node* p = dparent.get(); p; p = p->parent)
@@ -1809,6 +2047,7 @@ Status Vfs::rename(OpenFile* h, const std::string& to, bool replaceIfExists) {
     if (src->parent) {
         src->parent->children.erase(lowerKey(src->name));
         src->parent->mutSeq++;
+        if (src->parent->listJob) src->parent->listJob->goneLocally.insert(lowerKey(src->name));
     }
     src->name = toName;
     src->parent = dparent.get();

@@ -830,6 +830,145 @@ static void testCopyRecognition() {
     CHECK(f.journalLeft() == 0);
 }
 
+// Issue #83: a large directory shows its first page at once; the other pages
+// are fetched in the background and reported as changes, so that Explorer
+// adds them to the open window. Names not loaded yet are never "not found".
+static void testProgressiveListing() {
+    Fixture f;
+    const int N = 420;  // 9 pages of 50
+    f.be->listPageSize = 50;
+    auto name = [](int i) {
+        char b[32];
+        std::snprintf(b, sizeof b, "f%03d.txt", i);
+        return std::string(b);
+    };
+    auto makeBig = [&](const std::string& dir) {
+        f.be->putDir(dir);
+        for (int i = 0; i < N; i++) f.be->put(dir + "/" + name(i), "x");
+    };
+    std::mutex cm;
+    std::vector<DirChange> changes;
+    f.vfs->setChangeListener([&](const std::vector<DirChange>& v) {
+        std::lock_guard<std::mutex> g(cm);
+        changes.insert(changes.end(), v.begin(), v.end());
+    });
+    auto changed = [&](DirChange::Kind kind, const std::string& prefix) {
+        std::lock_guard<std::mutex> g(cm);
+        return std::count_if(changes.begin(), changes.end(), [&](const DirChange& c) {
+            return c.kind == kind && c.path.rfind(prefix, 0) == 0;
+        });
+    };
+    auto list = [&](const std::string& dir) {
+        OpenFile* d = nullptr;
+        FileInfo fi;
+        std::vector<DirEntry> ents;
+        if (f.vfs->open(dir, d, fi) != Status::Ok) return ents;
+        CHECK_ST(f.vfs->readDir(d, ents), Status::Ok);
+        f.vfs->close(d);
+        return ents;
+    };
+    FileInfo fi;
+    OpenFile* h = nullptr;
+
+    // First page now, then the rest; every later entry is reported once.
+    makeBig("/big");
+    f.be->listDelayMs = 150;
+    CHECK(list("/big").size() == 50);
+    CHECK_ST(f.vfs->getInfo("/big/" + name(N - 1), fi), Status::Ok);  // waits for its page
+    CHECK_ST(f.vfs->getInfo("/big/nothing.txt", fi), Status::NotFound);  // after all pages
+    CHECK(list("/big").size() == static_cast<size_t>(N));
+    CHECK(changed(DirChange::Added, "/big/") == N - 50);
+    CHECK(changed(DirChange::Removed, "/big/") == 0);
+
+    // Creating a name that is on a page still coming: it exists.
+    makeBig("/big2");
+    f.vfs->invalidateAll();
+    CHECK(list("/big2").size() == 50);
+    CHECK_ST(f.vfs->create("/big2/" + name(N - 2), false, h, fi), Status::Exists);
+    CHECK_ST(f.writeNew("/big2/new.txt", "mine"), Status::Ok);
+    CHECK(f.idle());
+    CHECK(f.remote("/big2/new.txt") == "mine");
+    CHECK(list("/big2").size() == static_cast<size_t>(N + 1));
+
+    // A refresh shows the old listing plus page 1 at once; what changed in the
+    // cloud is reported as the pages come. A page answered before a local
+    // delete must not bring the file back, and as the delete shifts the
+    // pages, removals wait for a listing without changes in between.
+    f.be->listDelayMs = 0;
+    f.be->listReplyDelayMs = 200;
+    f.be->put("/big/zzz-new.txt", "y");
+    f.be->erase("/big/" + name(5));
+    f.be->put("/big/" + name(7), "changed");
+    {
+        std::lock_guard<std::mutex> g(cm);
+        changes.clear();
+    }
+    auto settle = [&](auto done) {
+        for (int i = 0; i < 300 && !done(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));  // every page is in
+    };
+    f.vfs->invalidateAll();
+    CHECK(list("/big").size() == static_cast<size_t>(N));  // old listing, page 1 merged
+    CHECK_ST(f.del("/big/" + name(80)), Status::Ok);      // page 2 is on its way
+    settle([&] { return changed(DirChange::Added, "/big/") > 0; });
+    CHECK_ST(f.vfs->getInfo("/big/" + name(80), fi), Status::NotFound);
+    CHECK(!f.be->exists("/big/" + name(80)));
+    CHECK(changed(DirChange::Added, "/big/") == 1);
+    CHECK(changed(DirChange::Modified, "/big/") == 1);
+    CHECK(changed(DirChange::Removed, "/big/") == 0);       // not yet: the pages shifted
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    CHECK(list("/big").size() >= static_cast<size_t>(N - 1));  // listed again
+    settle([&] { return changed(DirChange::Removed, "/big/") > 0; });
+    CHECK(changed(DirChange::Removed, "/big/") == 1);       // name(5), once
+    CHECK(changed(DirChange::Added, "/big/") == 1 && changed(DirChange::Modified, "/big/") == 1);
+    CHECK(list("/big").size() == static_cast<size_t>(N - 1));
+    CHECK_ST(f.vfs->getInfo("/big/" + name(5), fi), Status::NotFound);
+    f.be->listReplyDelayMs = 0;
+
+    // A page that fails: what is loaded stays, a name that may be on the
+    // missing pages is an error (not "not found"), and the next listing recovers.
+    makeBig("/big3");
+    f.vfs->invalidateAll();
+    f.be->listDelayMs = 200;
+    CHECK(list("/big3").size() == 50);
+    f.be->failNext("list", Status::Network, -1);
+    CHECK_ST(f.vfs->getInfo("/big3/" + name(N - 1), fi), Status::Network);
+    CHECK_ST(f.vfs->create("/big3/" + name(N - 1), false, h, fi), Status::Network);
+    f.be->clearFailures();
+    f.be->listDelayMs = 0;
+    f.vfs->invalidateAll();
+    CHECK_ST(f.vfs->getInfo("/big3/" + name(N - 1), fi), Status::Ok);
+    CHECK(list("/big3").size() == static_cast<size_t>(N));
+
+    // Many openers at once share one listing.
+    makeBig("/big5");
+    f.vfs->invalidateAll();
+    CHECK(list("/").size() == 4);  // root listed again first
+    f.be->listDelayMs = 100;
+    int calls0 = f.be->listCalls.load();
+    {
+        std::vector<std::thread> ts;
+        std::atomic<int> short_{0};
+        for (int i = 0; i < 8; i++)
+            ts.emplace_back([&] {
+                if (list("/big5").size() < 50) short_++;
+            });
+        for (auto& t : ts) t.join();
+        CHECK(short_ == 0);
+    }
+    CHECK_ST(f.vfs->getInfo("/big5/" + name(N - 1), fi), Status::Ok);
+    CHECK(f.be->listCalls.load() - calls0 == (N + 49) / 50);  // each page once
+    f.be->listDelayMs = 0;
+
+    // Unmounting while pages are on their way.
+    makeBig("/big4");
+    f.vfs->invalidateAll();
+    f.be->listDelayMs = 300;
+    CHECK(list("/big4").size() == 50);
+    f.vfs->stop();
+    f.vfs->setChangeListener(nullptr);
+}
+
 // Issue #86: transfers leave nothing behind. An uploaded file's local copy
 // goes right away (or when it is closed), read data once it was unused for
 // cacheIdleMs, and everything clean when the drive is unmounted.
@@ -1336,6 +1475,7 @@ int main() {
         {"partialEditReuse", testPartialEditReuse},
         {"partialEditConflict", testPartialEditConflict},
         {"copyRecognition", testCopyRecognition},
+        {"progressiveListing", testProgressiveListing},
         {"remoteChangeAndErrors", testRemoteChangeAndErrors},
         {"writeDuringUpload", testWriteDuringUpload},
         {"journalRecovery", testJournalRecovery},

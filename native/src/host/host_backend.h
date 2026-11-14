@@ -26,6 +26,8 @@ public:
     int readTimeoutMs = 120000;
 
     Status list(const std::string& dir, std::vector<RemoteEntry>& out) override;
+    Status listPage(const std::string& dir, int page, std::vector<RemoteEntry>& out, bool& more,
+                    uint64_t& total) override;
     Status read(const std::string& path, const std::string& version, uint64_t off, size_t len,
                 char* buf) override;  // unsupported: use readToFile
     Status readToFile(const std::string& path, const std::string& version, uint64_t off,

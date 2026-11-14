@@ -40,6 +40,17 @@ public:
     // Lists a directory completely (the implementation handles paging).
     virtual Status list(const std::string& dir, std::vector<RemoteEntry>& out) = 0;
 
+    // One page (1-based) of a listing, so that a large directory can be shown
+    // before all of it arrived. `more`: further pages follow; `total`: entries
+    // in the directory if known, else 0. Without paging, page 1 is everything.
+    virtual Status listPage(const std::string& dir, int page, std::vector<RemoteEntry>& out,
+                            bool& more, uint64_t& total) {
+        more = false;
+        total = 0;
+        out.clear();
+        return page == 1 ? list(dir, out) : Status::Ok;
+    }
+
     // Reads exactly `len` bytes at `off`. When `version` is non-empty the
     // implementation must fail with Status::Conflict if the object changed.
     virtual Status read(const std::string& path, const std::string& version,

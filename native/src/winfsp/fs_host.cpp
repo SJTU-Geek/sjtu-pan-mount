@@ -5,6 +5,7 @@
 #include <sddl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <vector>
 
@@ -530,11 +531,71 @@ long FsHost::mount(std::string& error) {
     }
     PWSTR actual = FspFileSystemMountPoint(fs_);
     actualMount_ = actual ? actual : mp;
+    notifyStop_ = false;
+    notifier_ = std::thread([this] { notifyLoop(); });
+    vfs_.setChangeListener([this](const std::vector<DirChange>& changes) {
+        std::lock_guard<std::mutex> g(notifyMu_);
+        if (notifyQueue_.size() < 200000) notifyQueue_.insert(notifyQueue_.end(), changes.begin(), changes.end());
+        notifyCv_.notify_one();
+    });
     return STATUS_SUCCESS;
+}
+
+void FsHost::notifyLoop() {
+    std::vector<char> buf(64 * 1024);
+    std::unique_lock<std::mutex> lk(notifyMu_);
+    for (;;) {
+        notifyCv_.wait(lk, [&] { return notifyStop_ || !notifyQueue_.empty(); });
+        if (notifyStop_) return;
+        std::deque<DirChange> batch;
+        batch.swap(notifyQueue_);
+        lk.unlock();
+        // Blocks renames while notifying; STATUS_CANT_WAIT: one is running, retry.
+        NTSTATUS st;
+        for (int i = 0; (st = FspFileSystemNotifyBegin(fs_, 1000)) == STATUS_CANT_WAIT && i < 50; i++)
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (NT_SUCCESS(st)) {
+            ULONG used = 0;
+            auto flush = [&] {
+                if (used) FspFileSystemNotify(fs_, reinterpret_cast<FSP_FSCTL_NOTIFY_INFO*>(buf.data()), used);
+                used = 0;
+            };
+            alignas(8) char one[sizeof(FSP_FSCTL_NOTIFY_INFO) + 1024 * sizeof(WCHAR)];
+            for (auto& c : batch) {
+                std::wstring name = toWinPath(c.path);
+                if (name.size() > 1024) continue;
+                auto* ni = reinterpret_cast<FSP_FSCTL_NOTIFY_INFO*>(one);
+                ni->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_NOTIFY_INFO) + name.size() * sizeof(WCHAR));
+                if (c.kind == DirChange::Modified) {
+                    ni->Filter = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+                    ni->Action = FILE_ACTION_MODIFIED;
+                } else {
+                    ni->Filter = c.isDir ? FILE_NOTIFY_CHANGE_DIR_NAME : FILE_NOTIFY_CHANGE_FILE_NAME;
+                    ni->Action = c.kind == DirChange::Added ? FILE_ACTION_ADDED : FILE_ACTION_REMOVED;
+                }
+                memcpy(ni->FileNameBuf, name.data(), name.size() * sizeof(WCHAR));
+                if (!FspFileSystemAddNotifyInfo(ni, buf.data(), static_cast<ULONG>(buf.size()), &used)) {
+                    flush();
+                    FspFileSystemAddNotifyInfo(ni, buf.data(), static_cast<ULONG>(buf.size()), &used);
+                }
+            }
+            flush();
+            FspFileSystemNotifyEnd(fs_);
+        }
+        lk.lock();
+    }
 }
 
 void FsHost::unmount() {
     if (!fs_) return;
+    vfs_.setChangeListener(nullptr);
+    {
+        std::lock_guard<std::mutex> g(notifyMu_);
+        notifyStop_ = true;
+        notifyQueue_.clear();
+    }
+    notifyCv_.notify_all();
+    if (notifier_.joinable()) notifier_.join();
     FspFileSystemStopDispatcher(fs_);
     FspFileSystemDelete(fs_);  // also removes the mount point
     fs_ = nullptr;

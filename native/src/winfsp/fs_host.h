@@ -1,6 +1,10 @@
 // Glue between WinFsp's native API (FSP_FILE_SYSTEM_INTERFACE) and the Vfs.
 #pragma once
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <string>
+#include <thread>
 
 #include "../core/vfs.h"
 
@@ -45,6 +49,16 @@ public:
     unsigned long securityDescriptorSize() const { return sdSize_; }
 
 private:
+    // Tells Windows about directory changes it cannot know (pages of a large
+    // listing arriving, remote changes), so open Explorer windows update.
+    // FspFileSystemNotify must not run in a file system operation: own thread.
+    void notifyLoop();
+    std::thread notifier_;
+    std::mutex notifyMu_;
+    std::condition_variable notifyCv_;
+    std::deque<DirChange> notifyQueue_;
+    bool notifyStop_ = false;
+
     Vfs& vfs_;
     FsHostOptions opt_;
     _FSP_FILE_SYSTEM* fs_ = nullptr;

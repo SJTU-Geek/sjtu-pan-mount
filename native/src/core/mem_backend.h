@@ -14,6 +14,8 @@ public:
     MemBackend();
 
     Status list(const std::string& dir, std::vector<RemoteEntry>& out) override;
+    Status listPage(const std::string& dir, int page, std::vector<RemoteEntry>& out, bool& more,
+                    uint64_t& total) override;
     Status read(const std::string& path, const std::string& version, uint64_t off, size_t len,
                 char* buf) override;
     Status copyFile(const std::string& from, const std::string& fromVersion, const std::string& to,
@@ -54,6 +56,9 @@ public:
     std::atomic<int> uploadChunkDelayMs{0};
     std::atomic<int> copyDropReplies{0};  // copies that succeed but answer Timeout
     std::atomic<int> readDelayMs{0};      // slow downloads
+    std::atomic<int> listPageSize{0};     // > 0: listings come in pages of this size
+    std::atomic<int> listDelayMs{0};      // per listing request, before it is served
+    std::atomic<int> listReplyDelayMs{0}; // per listing request, after (the answer ages)
     std::atomic<int> activeUploads{0}, maxActiveUploads{0};
     uint64_t quotaTotal = 100ull << 30;
 

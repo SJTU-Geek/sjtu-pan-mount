@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <list>
 #include <map>
@@ -35,6 +36,7 @@ struct VfsOptions {
     int uploadDelayMs = 2000;             // debounce after the last close
     int openIdleMs = 30000;               // upload a file that stays open once unmodified this long
     int uploadWorkers = 6;                // files uploaded concurrently (6 ~ a browser per host)
+    int listWorkers = 4;                  // pages of large directory listings fetched concurrently
     int retryBaseMs = 2000;
     int retryMaxMs = 300000;
     bool readOnly = false;
@@ -68,8 +70,19 @@ struct Event {
     size_t pending = 0;  // files still waiting for upload after this event
 };
 
+// A change Windows should hear about, so that an Explorer window showing the
+// directory updates: more pages of a large listing arriving, or changes made
+// in the cloud found by a refresh. (Local changes Windows knows already.)
+struct DirChange {
+    enum Kind { Added, Removed, Modified };
+    Kind kind = Added;
+    std::string path;
+    bool isDir = false;
+};
+
 struct Node;
 using NodePtr = std::shared_ptr<Node>;
+struct ListJob;
 
 // Who opens a file (WinFsp tells the process and the granted access). Lets the
 // Vfs recognise a process copying one cloud file into a new one.
@@ -147,6 +160,8 @@ public:
     // Retries uploads that are backing off after a failure now, e.g. after the
     // user logged in again. Keeps the failure count, so a repeat failure still backs off.
     void retryFailedUploads();
+    // Receives batches of directory changes, from any thread, with no lock held.
+    void setChangeListener(std::function<void(const std::vector<DirChange>&)> fn);
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -156,7 +171,22 @@ private:
 
     Status resolve(const std::string& path, NodePtr& out);
     Status ensureListed(const NodePtr& dir, bool force = false);
-    void mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced);
+    // Merges a complete listing; `changes` (if given) receives what differs.
+    void mergeListing(const NodePtr& dir, const std::vector<RemoteEntry>& ents, bool raced,
+                      std::vector<DirChange>* changes = nullptr);
+    void mergeEntryLocked(const NodePtr& dir, const RemoteEntry& e, const std::string& key,
+                          std::vector<DirChange>* changes);
+    // Large directories (SJTU-Geek/J-AIDE#83): the first page is shown at once,
+    // the others are fetched in the background and merged as they arrive.
+    void mergePageLocked(const NodePtr& dir, ListJob& job, const std::vector<RemoteEntry>& ents,
+                         std::vector<DirChange>* changes);
+    void finishListLocked(const NodePtr& dir, const std::shared_ptr<ListJob>& job,
+                          std::vector<DirChange>* changes);
+    void endListLocked(const NodePtr& dir, const std::shared_ptr<ListJob>& job, Status s);
+    // Before answering "no such name" for a directory still being listed.
+    Status awaitListingLocked(std::unique_lock<std::mutex>& lk, const NodePtr& dir);
+    void listerLoop();
+    void notifyChanges(const std::vector<DirChange>& changes);
     std::string pathOfLocked(const Node* n) const;
     void fillInfoLocked(const Node* n, FileInfo& info) const;
     void detachLocked(const NodePtr& n);
@@ -223,6 +253,17 @@ private:
     int uploadsInFlight_ = 0;  // picked by a worker and not fully finished (journal, events)
     bool started_ = false;
     std::vector<std::thread> workers_;
+
+    struct PageTask {
+        NodePtr dir;
+        std::shared_ptr<ListJob> job;
+        int page = 0;
+    };
+    std::deque<PageTask> listQueue_;
+    std::condition_variable listWorkCv_, listDoneCv_;
+    std::vector<std::thread> listers_;
+    std::mutex changeMu_;
+    std::function<void(const std::vector<DirChange>&)> onChange_;
 
     uint64_t quotaTotal_ = 0, quotaUsed_ = 0;
     Clock::time_point quotaAt_{};

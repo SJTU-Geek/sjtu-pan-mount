@@ -152,10 +152,17 @@ private:
         host_.on("remote/list", [this](const json& p, const rpc::Responder& r) {
             async([this, p, r] {
                 std::vector<RemoteEntry> ents;
-                Status s = store_->list(p.value("path", ""), ents);
+                bool more = false;
+                uint64_t total = 0;
+                int page = p.value("page", 0);
+                Status s = page > 0 ? store_->listPage(p.value("path", ""), page, ents, more, total)
+                                    : store_->list(p.value("path", ""), ents);
                 json arr = json::array();
                 for (auto& e : ents) arr.push_back(entryJson(e));
-                reply(r, s, {{"entries", arr}});
+                json res = {{"entries", arr}};
+                if (more) res["more"] = true;
+                if (total) res["total"] = total;
+                reply(r, s, res);
             });
         });
         host_.on("remote/read", [this](const json& p, const rpc::Responder& r) {

@@ -66,14 +66,32 @@ RemoteEntry HostBackend::toEntry(const json& j) {
 }
 
 Status HostBackend::list(const std::string& dir, std::vector<RemoteEntry>& out) {
-    rpc::CallResult r = peer_.call("remote/list", {{"path", dir}}, metaTimeoutMs);
-    if (!r.ok) return toStatus(r);
+    bool more;
+    uint64_t total;
+    return listPage(dir, 0, out, more, total);
+}
+
+// page 0: the whole listing. A host without paging ignores `page` and answers
+// everything without `more`.
+Status HostBackend::listPage(const std::string& dir, int page, std::vector<RemoteEntry>& out,
+                             bool& more, uint64_t& total) {
+    json params = {{"path", dir}};
+    if (page > 0) params["page"] = page;
+    rpc::CallResult r = peer_.call("remote/list", params, metaTimeoutMs);
     out.clear();
+    more = false;
+    total = 0;
+    if (!r.ok) return toStatus(r);
     if (r.result.contains("entries") && r.result["entries"].is_array())
         for (auto& e : r.result["entries"]) {
             RemoteEntry re = toEntry(e);
             if (!re.name.empty()) out.push_back(std::move(re));
         }
+    if (page > 0) {
+        more = r.result.value("more", false) && !out.empty();
+        if (r.result.contains("total") && r.result["total"].is_number_unsigned())
+            total = r.result["total"].get<uint64_t>();
+    }
     return Status::Ok;
 }
 
