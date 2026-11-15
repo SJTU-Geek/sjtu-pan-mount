@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
+#include <cwctype>
 #include <mutex>
 #include <vector>
 
@@ -451,12 +453,51 @@ const FSP_FILE_SYSTEM_INTERFACE kInterface = makeInterface();
 
 }  // namespace
 
+namespace {
+// SID string of the user running panfs ("" if it cannot be determined).
+std::wstring currentUserSid() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return L"";
+    std::vector<BYTE> buf(256);
+    DWORD len = 0;
+    std::wstring out;
+    if (!GetTokenInformation(token, TokenUser, buf.data(), static_cast<DWORD>(buf.size()), &len) &&
+        GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        buf.resize(len);
+        if (!GetTokenInformation(token, TokenUser, buf.data(), len, &len)) buf.clear();
+    }
+    LPWSTR str = nullptr;
+    if (!buf.empty() && ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(buf.data())->User.Sid, &str)) {
+        out = str;
+        LocalFree(str);
+    }
+    CloseHandle(token);
+    return out;
+}
+}  // namespace
+
+bool globalMountAllowed() {
+    DWORD value = 0, size = sizeof value;
+    // WinFsp keeps its settings in the 32-bit registry view.
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WinFsp", L"MountUseMountmgrFromFSD",
+                        RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6432KEY, nullptr, &value, &size) == ERROR_SUCCESS &&
+           value != 0;
+}
+
 FsHost::FsHost(Vfs& vfs, FsHostOptions opt) : vfs_(vfs), opt_(std::move(opt)) {
     // Single-user mount: everyone who can reach the drive gets full access.
+    // A global drive can be reached from every logon session on the machine,
+    // other users' included: then only this user (in any of their sessions,
+    // elevated or not) and the system get access.
+    std::wstring sddl = L"O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)";
+    if (opt_.global) {
+        std::wstring me = currentUserSid();
+        if (!me.empty()) sddl = L"O:" + me + L"G:" + me + L"D:P(A;;FA;;;SY)(A;;FA;;;" + me + L")";
+    }
     PSECURITY_DESCRIPTOR sd = nullptr;
     ULONG size = 0;
-    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)", SDDL_REVISION_1, &sd, &size)) {
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.c_str(), SDDL_REVISION_1, &sd,
+                                                             &size)) {
         sd_ = sd;
         sdSize_ = size;
     }
@@ -515,7 +556,30 @@ long FsHost::mount(std::string& error) {
     }
 
     std::wstring mp = opt_.mountPoint;
-    st = FspFileSystemSetMountPoint(fs_, mp.empty() ? nullptr : mp.data());
+    global_ = false;
+    globalError_.clear();
+    bool isLetter = mp.empty() || (mp.size() == 2 && mp[1] == L':' && iswalpha(mp[0]));
+    if (opt_.global && isLetter) {
+        std::wstring letter = mp;
+        if (letter.empty()) {  // the Mount Manager needs an explicit letter
+            DWORD used = GetLogicalDrives();
+            for (wchar_t d = L'Z'; d >= L'D' && letter.empty(); d--)
+                if (!(used & (1u << (d - L'A')))) letter = std::wstring{d, L':'};
+        }
+        std::wstring global = L"\\\\.\\" + letter;
+        st = letter.empty() ? STATUS_NO_SUCH_DEVICE : FspFileSystemSetMountPoint(fs_, global.data());
+        if (NT_SUCCESS(st)) {
+            global_ = true;
+            mp = letter;
+        } else {
+            char code[16];
+            std::snprintf(code, sizeof code, "0x%08lX", static_cast<unsigned long>(st));
+            globalError_ = globalMountAllowed()
+                               ? std::string("Mount Manager drive failed (") + code + ")"
+                               : std::string("WinFsp setting MountUseMountmgrFromFSD is not set (") + code + ")";
+        }
+    }
+    if (!global_) st = FspFileSystemSetMountPoint(fs_, mp.empty() ? nullptr : mp.data());
     if (!NT_SUCCESS(st)) {
         error = "cannot use mount point (already in use?)";
         FspFileSystemDelete(fs_);
@@ -531,6 +595,7 @@ long FsHost::mount(std::string& error) {
     }
     PWSTR actual = FspFileSystemMountPoint(fs_);
     actualMount_ = actual ? actual : mp;
+    if (actualMount_.rfind(L"\\\\.\\", 0) == 0) actualMount_ = actualMount_.substr(4);  // \\.\X: -> X:
     notifyStop_ = false;
     notifier_ = std::thread([this] { notifyLoop(); });
     vfs_.setChangeListener([this](const std::vector<DirChange>& changes) {

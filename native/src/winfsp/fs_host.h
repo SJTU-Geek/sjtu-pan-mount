@@ -20,6 +20,14 @@ struct FsHostOptions {
     // most applications treat it as a network drive (no indexing, no thumbnail
     // pre-scans, longer timeouts) instead of a local disk.
     bool network = false;
+    // Create the drive letter through the Mount Manager (\\.\X:), visible in
+    // every logon session. A drive letter defined the usual way exists only in
+    // the logon session that mounted it: programs running as administrator
+    // (installers, after the UAC prompt) live in another one and cannot see it.
+    // Without administrator rights this needs the WinFsp registry setting
+    // MountUseMountmgrFromFSD (see globalMountAllowed); if it fails, the drive
+    // is mounted the usual way. Access is limited to the current user.
+    bool global = false;
     // Mark files with FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS so that Explorer
     // does not download them just to draw thumbnails.
     bool recallAttribute = false;
@@ -42,6 +50,10 @@ public:
     long mount(std::string& error);
     void unmount();
     std::wstring mountPoint() const { return actualMount_; }
+    // Mounted through the Mount Manager (see FsHostOptions::global).
+    bool global() const { return global_; }
+    // Why a requested global mount fell back to the usual one ("" if it did not).
+    const std::string& globalError() const { return globalError_; }
 
     Vfs& vfs() { return vfs_; }
     const FsHostOptions& options() const { return opt_; }
@@ -65,7 +77,12 @@ private:
     void* sd_ = nullptr;
     unsigned long sdSize_ = 0;
     std::wstring actualMount_;
+    bool global_ = false;
+    std::string globalError_;
 };
+
+// The WinFsp setting that lets a non-administrator create Mount Manager drives.
+bool globalMountAllowed();
 
 std::string wideToUtf8(const wchar_t* w, size_t len);
 std::wstring utf8ToWide(const std::string& s);

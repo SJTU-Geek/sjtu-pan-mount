@@ -98,7 +98,8 @@ void listDrives() {
         }
         (taken ? used : free).push_back(std::string{static_cast<char>('A' + i), ':'});
     }
-    writeMessage({{"free", free}, {"used", used}});
+    // globalMount: drives can be created for all logon sessions (see FsHostOptions::global).
+    writeMessage({{"free", free}, {"used", used}, {"globalMount", globalMountAllowed()}});
 }
 
 void usage() {
@@ -315,11 +316,12 @@ private:
     void mount(const json& p, const rpc::Responder& r) {
         std::lock_guard<std::timed_mutex> lk(lifeMu_);
         std::string mountPoint, label;
-        bool readOnly = cfg_.vfs.readOnly, network = false;
+        bool readOnly = cfg_.vfs.readOnly, network = false, global = false;
         if (!rpc::getString(p, "mountPoint", mountPoint, false, r)) return;
         if (!rpc::getString(p, "volumeLabel", label, false, r)) return;
         if (!rpc::getBool(p, "readOnly", readOnly, r)) return;
         if (!rpc::getBool(p, "network", network, r)) return;
+        if (!rpc::getBool(p, "global", global, r)) return;
         if (shuttingDown_) return r.failReason("shuttingDown", "shutdown is in progress");
         if (auto m = current()) {
             return r.failReason("alreadyMounted", "already mounted at " + m->mountPoint,
@@ -340,6 +342,7 @@ private:
         FsHostOptions fo = cfg_.host;
         fo.readOnly = readOnly;
         fo.network = network;
+        fo.global = global;
         fo.mountPoint = utf8ToWide(mountPoint);
         if (!label.empty()) fo.volumeLabel = utf8ToWide(label);
         auto host = std::make_shared<FsHost>(*vfs, fo);
@@ -358,7 +361,9 @@ private:
             std::lock_guard<std::mutex> g(stateMu_);
             mounted_ = m;
         }
-        r.ok({{"mountPoint", m->mountPoint}});
+        json res = {{"mountPoint", m->mountPoint}, {"global", host->global()}};
+        if (!host->globalError().empty()) res["globalError"] = host->globalError();
+        r.ok(res);
     }
 
     // Caller holds lifeMu_. Returns the number of uploads left in the journal.

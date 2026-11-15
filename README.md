@@ -171,11 +171,24 @@ panfs.exe --mem                   # 内存演示后端，不需要宿主应答�
 
 其余参数见 `panfs.exe --help`（缓存上限、目录缓存时间、并行上传数等）。挂载点、卷标、只读、本地 / 网络磁盘在 `mount` 请求里指定。
 
-`panfs.exe --list-drives` 输出可用于挂载的盘符后退出（`{"free":["G:",…],"used":["C:",…]}`；记住但当前未连接的网络盘也算占用），
-宿主用它让用户选盘符，不需要先挂载。
+`panfs.exe --list-drives` 输出可用于挂载的盘符后退出（`{"free":["G:",…],"used":["C:",…],"globalMount":false}`；记住但当前未连接的网络盘也算占用；
+`globalMount` 见下），宿主用它让用户选盘符，不需要先挂载。
 
 挂载为网络磁盘（`network: true`）时，Windows 把它当成网络驱动器：资源管理器、搜索索引和多数软件不会主动扫描它
 （不预读缩略图、不建索引）。实测与本地磁盘方式一样快，也可以用 UNC 路径 `\\sjtu-pan\pan` 访问。
+
+**以管理员身份运行的程序看不到盘符**：普通方式创建的盘符只属于挂载它的登录会话，而 UAC 提升后的程序（安装包大多
+要求管理员权限）运行在另一个会话里，在那里 J: 不存在，安装包就「打不开」（实测：提升后的 `cmd` 报「系统找不到指定的路径」）。
+`mount` 带 `global: true` 时改由 Windows 挂载管理器创建盘符（WinFsp 的 `\\.\X:` 写法），所有会话都能看到，
+提升后的程序可以照常读取和运行盘上的文件。
+
+- 普通用户这样做需要 WinFsp 的注册表设置 `HKLM\SOFTWARE\WinFsp` 下的 `MountUseMountmgrFromFSD=1`（32 位视图，
+  `reg add HKLM\SOFTWARE\WinFsp /v MountUseMountmgrFromFSD /t REG_DWORD /d 1 /f /reg:32`），只需管理员设置一次；
+  `--list-drives` 的 `globalMount` 表示是否已设置。WinFsp 说明此设置「不建议普遍使用」：设置后任何 WinFsp 文件系统
+  都能不经管理员创建全局盘符，所以宿主应让用户自己选择打开。
+- 全局盘符这台电脑上的所有用户都看得到，所以此时盘上的访问权限只给当前用户和 SYSTEM（平时是所有人完全控制）。
+- 只支持本地磁盘方式：挂载管理器不接受网络文件系统（返回 `0xC000000D`）。
+- 不满足条件时照常挂载为当前会话的盘符，回复里 `global: false` 并给出 `globalError`。
 
 ## 与宿主的协议
 
@@ -248,7 +261,7 @@ panfs 以共享读写方式打开缓存文件，并保证交接期间不改动�
 | 方法 | 参数 | 结果 | 说明 |
 |---|---|---|---|
 | `initialize` | `protocolVersion`（必填）、`clientInfo`、`capabilities.uploadReuse.partSize`（宿主能复用没改动的上传分块时给出分块大小，须是 1 MiB 的整数倍）、`capabilities.uploadStream.partSize`（宿主能边写边传时给出分块大小，同样要求） | `protocolVersion`、`serverInfo`、`capabilities.winfsp`、`capabilities.backend`（`host` / `memory`）、`capabilities.uploadReuse`、`capabilities.uploadStream` | 必须是第一条请求；之前的其他请求返回 `-32002` |
-| `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly`、`network`（挂载为网络磁盘，UNC 名 `\\sjtu-pan\pan`） | `mountPoint` | 同一时间只能挂载一个 |
+| `mount` | `mountPoint`（如 `"Z:"`，缺省取第一个空闲盘符）、`volumeLabel`、`readOnly`、`network`（挂载为网络磁盘，UNC 名 `\\sjtu-pan\pan`）、`global`（全局盘符，以管理员身份运行的程序也能访问，见「运行」） | `mountPoint`、`global`（是否真的是全局盘符）、`globalError`（要求了但没做到的原因） | 同一时间只能挂载一个 |
 | `status` | — | `mounted`、`mountPoint`、`pendingUploads` | |
 | `refresh` | — | `{}` | 丢弃目录缓存，并立即重试正在退避的失败上传（例如用户刚重新登录） |
 | `upload/commit` | `uploadId` | `commit` | 见上文；只在 `remote/upload` 进行中有意义，未知的 `uploadId` 回答 `false` |
@@ -376,7 +389,8 @@ winfsp-tests-x64 --external --resilient rename_test
 
 - 文件名大小写不敏感的比较只处理了 ASCII。
 - 云端文件名里 Windows 不允许的字符（`: * ? " < > |` 等）显示为 Unicode 私有区字符。
-- 不支持硬链接、符号链接 / 重解析点、备用数据流、ACL（固定为所有人完全控制）。
+- 不支持硬链接、符号链接 / 重解析点、备用数据流、ACL（固定为所有人完全控制；全局盘符时只给当前用户和 SYSTEM）。
+- 以管理员身份运行的程序默认看不到盘符（见「运行」）：用全局盘符，或先把安装包复制到本地再运行。
 - 修改时间和文件属性只在本次挂载内保持。
 - 同一文件的并发读写是串行的。
 - 大文件夹分页取的过程中如果有增删（本机或别处），页的边界会移动，可能漏掉一项：这时不删除任何条目，1 秒后再列一次补上。
